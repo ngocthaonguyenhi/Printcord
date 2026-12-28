@@ -1,9 +1,9 @@
 # Message Exporter for Discord
 
-An open-source (MPL-2.0), local-only Chrome/Edge/Brave extension that exports messages **and attachments** (images, videos, audio, files) from a Discord channel or DM to **HTML**, **JSON**, **CSV**, **TXT**, and **Offline ZIP Bundles**.
+An open-source (MPL-2.0), local-only Chrome/Edge/Brave extension that exports messages, **attachments** (images, videos, audio, files), and **chat snapshots (screenshots)** from a Discord channel or DM to **HTML**, **JSON**, **CSV**, **TXT**, **Google Docs / Word (`.docx`)**, **PNG Snapshot Archives (`.zip`)**, and **Offline ZIP Bundles**.
 
 - **100% local & zero telemetry**: no build step, no external dependencies, no accounts, no analytics, no paywall.
-- **Minimal permissions**: only `storage` (remember your preferences) plus `discord.com` and Discord's media CDNs (`cdn.discordapp.com`, `media.discordapp.net`) to archive attachments directly on your machine.
+- **Minimal permissions**: only `storage` (remember your preferences) and `activeTab` (for optional 100% live screen snapshot capture) plus `discord.com` and Discord's media CDNs (`cdn.discordapp.com`, `media.discordapp.net`) to archive attachments directly on your machine.
 - **Memory-only token handling**: your session token stays in isolated memory and is never written to the DOM or sent anywhere other than `discord.com`.
 - **Independent project**: original clean-room codebase and visual identity (graphite + teal/sky palette). Not affiliated with or endorsed by Discord Inc.
 
@@ -14,10 +14,14 @@ An open-source (MPL-2.0), local-only Chrome/Edge/Brave extension that exports me
 
 ## Features
 
-- **Quick Popup**: auto-detects the open server/channel or DM (with icon & name), format tiles (`HTML`, `JSON`, `CSV`, `TXT`), segmented time-range presets (`All`, `24h`, `7 days`, `30 days`, `Custom`), message limit, attachment archiver filters (**Images**, **Videos**, **Audio**, **Files**, **Embeds & Stickers**), and auto-download toggle.
+- **Quick Popup**: auto-detects the open server/channel or DM (with icon & name), format & snapshot tiles (`HTML`, `JSON`, `CSV`, `TXT`, `DOCX`, `PNG`), snapshot capture mode (`API Dark UI` or `Live Screen 100%`), segmented time-range presets (`All`, `24h`, `7 days`, `30 days`, `Custom`), message limit, attachment archiver filters (**Images**, **Videos**, **Audio**, **Files**, **Embeds & Stickers**), and auto-download toggle.
 - **Live Export Dashboard**:
   - **Pause / Resume** and **Stop** (save partial export at any point).
   - Live progress bar, elapsed timer, and real-time counters (**Messages**, **Attachments + total size**, **Participants**, **Messages/sec**).
+  - **Chat Snapshots (`.docx` for Google Docs / Word + `.zip` PNG strips)**:
+    - **API Dark UI**: renders Retina (`2x`) Discord Dark (`#313338`) chat screenshot strips directly from fetched API data in the background — pre-fetching & embedding avatars, clan tags, system welcome messages (*"Wave to say hi!"*), stickers, emojis, attachments, and rich embeds, sliced cleanly between message boundaries with zero scrollbar.
+    - **Live Screen 100%**: auto-scrolls the open Discord tab (`Newest → older` auto-ordered chronologically, or `Current view ↓`), hides floating *"Jump to Present"* bars and hover toolbars, and crops `captureVisibleTab` frames strictly along message boundaries for 100% pixel-identical screenshots.
+    - Packages frames into **`Google Docs (.docx)`** (6.5" stacked rows ready to upload/open directly in Google Docs or Word) and/or **`Snapshots (.zip)`** (`snapshots/snapshot_0001.png`, … + `_index.tsv`), plus an interactive **Snapshots** preview sheet right inside the dashboard.
   - **Attachment & Offline Archiver (`.zip`)**: built-in pure-JS PKZIP/ZIP64 archiver downloads images, videos, audio, and files concurrently into **`Attachments (.zip)`** or a self-contained **`Offline Bundle (.zip)`** where HTML/JSON/CSV/TXT automatically reference local `attachments/...` paths so media works offline forever even after Discord CDN links expire.
   - Instant snapshot downloads in any format + **Attachment links (`.txt`)** export, even while fetching is still running or paused.
   - Built-in **Live Preview** pane and **Dark / Light** theme switcher.
@@ -47,7 +51,7 @@ python3 scripts/package.py           # validate + build dist/discord-message-exp
 python3 scripts/make_icons.py        # regenerate icons/ (pure Python stdlib, 4x4 supersampled)
 ```
 
-To run the 73-case test suite (markdown, XSS/CSP escaping, HTML/JSON/CSV/TXT formatters):
+To run the 96-case test suite (markdown, XSS/CSP escaping, HTML/JSON/CSV/TXT/DOCX/Snapshot formatters):
 
 ```sh
 node tests/run.mjs                   # with Node 18+ (also updates tests/output/sample.*)
@@ -66,6 +70,8 @@ node tests/run.mjs                   # with Node 18+ (also updates tests/output/
 | JSON   | Normalized messages plus channel, server, role, and range metadata (`local_path` included inside Offline Bundles). |
 | CSV    | One row per message (UTF-8 with BOM, hardened against spreadsheet formula injection). |
 | TXT    | Clean `<Name>: <Message> - (<Extras>) [<Time>]` transcript (plus optional attachment URL list `.txt`). |
+| DOCX   | **`Google Docs (.docx)`**: OpenXML document with sequential PNG chat screenshot strips stacked row-by-row across 6.5" pages, ready to upload/open directly in Google Docs or Word. |
+| PNG    | **`Snapshots (.zip)`**: numbered Retina PNG chat screenshot strips (`snapshots/snapshot_0001.png`, …) + `snapshots/_index.tsv` manifest. |
 | ZIP    | **`Attachments (.zip)`** (downloaded images, videos, audio, files + `_index.tsv`) or **`Offline Bundle (.zip)`** (selected chat formats rewritten to local `attachments/...` paths + media files). |
 
 Discord CDN URLs expire after ~24 hours; use **Offline Bundle (`.zip`)** or enable **Archive attachments** in the popup whenever you want permanent offline copies of images, videos, audio, and files.
@@ -76,11 +82,11 @@ Discord CDN URLs expire after ~24 hours; use **Offline Bundle (`.zip`)** or enab
 discord.com page
   └─ src/inject.js   (MAIN world)  observes the Authorization header of Discord's own requests
         │ window.postMessage
-  └─ src/content.js  (isolated)    keeps the token in memory, answers only this extension
+  └─ src/content.js  (isolated)    keeps the token in memory + drives message-aligned live screen capture
         │ chrome.tabs.sendMessage
-popup/      choose formats, time range presets & attachment filters → opens export/export.html
-export/     rate-limit-aware fetcher with pause/resume, live stats, ZIP archiver & preview
-src/lib/    api.js, normalize.js, markdown.js, html.js, formatters.js, attachments.js, zip.js, util.js
+popup/      choose formats, snapshot modes, time range presets & attachment filters → opens export/export.html
+export/     rate-limit-aware fetcher with pause/resume, live stats, snapshot generator, ZIP archiver & preview
+src/lib/    api.js, normalize.js, markdown.js, html.js, formatters.js, snapshot.js, live_capture.js, docx.js, attachments.js, zip.js, util.js
 src/ui/     theme.css (shared graphite + teal/sky design system), dom.js
 icons/      extension icons (generated by scripts/make_icons.py)
 scripts/    package.py (validate + zip), make_icons.py — not shipped in the package
@@ -95,7 +101,12 @@ This project is an independent open-source tool and is **not affiliated with, as
 
 ## Tiếng Việt
 
-Tiện ích mã nguồn mở (MPL-2.0) chạy hoàn toàn cục bộ trên trình duyệt để xuất tin nhắn **và tệp đính kèm** (ảnh, video, âm thanh, tài liệu) từ kênh hoặc DM trên Discord sang **HTML**, **JSON**, **CSV**, **TXT** và **gói lưu trữ ngoại tuyến `.zip`**. Thiết kế giao diện và mã nguồn độc lập hoàn toàn (bảng màu Graphite + Teal/Sky), không liên kết hay trực thuộc Discord Inc.
+Tiện ích mã nguồn mở (MPL-2.0) chạy hoàn toàn cục bộ trên trình duyệt để xuất tin nhắn, **tệp đính kèm** (ảnh, video, âm thanh, tài liệu) và **ảnh chụp đoạn chat (Chat Snapshots)** từ kênh hoặc DM trên Discord sang **HTML**, **JSON**, **CSV**, **TXT**, **Google Docs / Word (`.docx`)**, **bộ ảnh chụp PNG (`.zip`)** và **gói lưu trữ ngoại tuyến `.zip`**. Thiết kế giao diện và mã nguồn độc lập hoàn toàn (bảng màu Graphite + Teal/Sky), không liên kết hay trực thuộc Discord Inc.
+
+- **Xuất Chat Snapshots (`.docx` cho Google Docs + `.zip` ảnh PNG)** với **2 cơ chế**:
+  - **API Dark UI**: kết xuất ngầm các dải ảnh chụp giao diện Discord Dark (`#313338`, độ phân giải 2x sắc nét) trực tiếp từ dữ liệu API — nhúng đầy đủ avatar, clan tag, lời chào hệ thống (*"Wave to say hi!"*), sticker, custom emoji, ảnh đính kèm và rich embed; tự động cắt theo ranh giới tin nhắn (không dính thanh cuộn, không cắt đôi chữ hay ảnh).
+  - **Live Screen 100%**: tự động cuộn tab Discord thật (`Newest → older` tự sắp theo thứ tự thời gian từ cũ đến mới, hoặc `Current view ↓` cuộn từ vị trí đang xem xuống), tự ẩn thanh nổi *"Jump to Present"* và thanh công cụ hover để chụp 100% pixel giao diện thật theo từng cụm tin nhắn.
+  - Xuất trực tiếp thành file **`.docx`** (xếp các ảnh chụp nối hàng từ trên xuống dưới theo khổ lề chuẩn Google Docs, mở/upload thẳng lên Google Docs) kèm gói **`.zip`** chứa từng ảnh `.png` đánh số thứ tự và khung xem trước **Snapshots** ngay trên trang Export.
 
 - **Lưu trữ Attachment đầy đủ (Ảnh, Video, Audio, File)**: bộ nén ZIP/ZIP64 thuần JS tải song song các tệp đính kèm về máy thành **`Attachments (.zip)`** hoặc **`Offline Bundle (.zip)`** (tự động đổi đường dẫn trong HTML/JSON/CSV/TXT sang thư mục cục bộ `attachments/...` để mở xem ảnh, phát video/âm thanh ngoại tuyến vĩnh viễn ngay cả khi link CDN của Discord hết hạn).
 - **Giao diện Popup**: tự nhận diện tên & biểu tượng server/kênh ở tab hiện tại, chọn định dạng, mốc thời gian (`All`, `24h`, `7 days`, `30 days`, `Custom`), lọc loại tệp đính kèm (`Images`, `Videos`, `Audio`, `Files`, `Embeds & Stickers`), giới hạn số tin nhắn và tự động tải khi hoàn tất.

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Message Exporter for Discord",
-  "version": "0.3.0",
-  "description": "Open-source, local-only message & attachment exporter for Discord channels and DMs (HTML, JSON, CSV, TXT, ZIP). Not affiliated with Discord Inc.",
+  "version": "0.4.0",
+  "description": "Open-source, local-only message, attachment & chat snapshot exporter for Discord (HTML, JSON, CSV, TXT, DOCX, PNG, ZIP). Not affiliated with Discord Inc.",
   "minimum_chrome_version": "111",
   "icons": {
     "16": "icons/icon16.png",
@@ -10,7 +10,7 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["storage"],
+  "permissions": ["storage", "activeTab"],
   "host_permissions": [
     "https://discord.com/*",
     "https://cdn.discordapp.com/*",

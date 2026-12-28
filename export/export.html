@@ -90,6 +90,63 @@
           <button class="dl" type="button" data-format="txt" disabled><span class="dl-ext">TXT</span><span class="dl-sub">Plain text</span></button>
         </div>
 
+        <!-- Chat Snapshots (.docx for Google Docs + .zip PNG strips) -->
+        <div class="snap-sec">
+          <div class="downloads-head">
+            <span class="label">Chat Snapshots</span>
+            <span id="snap-summary" class="muted">Google Docs &amp; PNG strips</span>
+          </div>
+          <div class="seg snap-seg" role="radiogroup" aria-label="Snapshot capture mode">
+            <label title="Render Discord Dark chat screenshots from API data in background (embeds images, stickers, avatars; no scrollbar)">
+              <input type="radio" name="smode" value="api" checked>
+              <span>API Dark UI</span>
+            </label>
+            <label title="Auto-scroll and capture 100% live pixels frame-by-frame from the open Discord tab">
+              <input type="radio" name="smode" value="capture">
+              <span>Live Screen 100%</span>
+            </label>
+          </div>
+          <div id="snap-live-opts" class="snap-live-opts" hidden>
+            <div class="seg snap-seg" role="radiogroup" aria-label="Live capture scroll direction">
+              <label title="Capture from newest backwards and order oldest-first automatically">
+                <input type="radio" name="sdir" value="up" checked>
+                <span>Newest → older</span>
+              </label>
+              <label title="Capture from your current scroll position downwards">
+                <input type="radio" name="sdir" value="down">
+                <span>Current view ↓</span>
+              </label>
+            </div>
+            <div class="snap-live-row">
+              <label class="snap-max-label">
+                <span class="muted">Max frames</span>
+                <input id="snap-max-frames" class="input snap-max-input" type="number" min="0" step="10" value="0" placeholder="0 = all">
+              </label>
+              <button id="snap-recapture" class="btn btn-ghost snap-recapture" type="button" hidden title="Discard cached live screenshots and capture fresh frames from the Discord tab">
+                ↻ Recapture
+              </button>
+            </div>
+          </div>
+          <div class="media-actions">
+            <button id="dl-snap-docx" class="btn btn-primary" type="button" disabled title="Export stacked chat screenshots as a .docx document ready for Google Docs or Word">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h8"/></svg>
+              <span id="dl-snap-docx-label">Google Docs (.docx)</span>
+            </button>
+            <button id="dl-snap-zip" class="btn" type="button" disabled title="Export numbered PNG chat screenshot strips as a .zip archive">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+              <span id="dl-snap-zip-label">Snapshots (.zip)</span>
+            </button>
+          </div>
+          <div id="snap-box" class="media-box" hidden>
+            <div class="media-box-head">
+              <span id="snap-status" class="muted">Preparing snapshots…</span>
+              <span id="snap-pct" class="mono">0%</span>
+              <button id="snap-cancel" class="btn btn-danger media-cancel" type="button">Stop</button>
+            </div>
+            <div class="bar" id="snap-bar"><div id="snap-bar-fill" class="bar-fill"></div></div>
+          </div>
+        </div>
+
         <div class="media-sec">
           <div class="downloads-head">
             <span class="label">Attachments</span>
@@ -135,6 +192,11 @@
       <div class="preview-head">
         <strong>Live preview</strong>
         <span id="preview-count" class="muted">Waiting for messages</span>
+        <span class="spacer"></span>
+        <div id="preview-tabs" class="preview-tabs" hidden>
+          <button id="tab-chat" class="ptab active" type="button">Chat HTML</button>
+          <button id="tab-snaps" class="ptab" type="button">Snapshots</button>
+        </div>
       </div>
       <div class="preview-body">
         <div id="preview-empty" class="preview-empty">
@@ -142,6 +204,7 @@
           <span class="muted">Messages will appear here as they are fetched.</span>
         </div>
         <iframe id="preview" title="Preview of exported messages" sandbox="allow-popups allow-popups-to-escape-sandbox" hidden></iframe>
+        <div id="snap-preview" class="snap-preview" hidden></div>
       </div>
     </section>
   </main>

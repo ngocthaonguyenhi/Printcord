@@ -8,12 +8,13 @@ import { fileURLToPath } from "node:url";
 import { runTests } from "./cases.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const { passed, failed, log, outputs } = runTests();
+const { passed, failed, log, outputs, docxBytes } = runTests();
 for (const line of log) console.log(line);
 
 const outDir = join(here, "output");
 mkdirSync(outDir, { recursive: true });
 for (const [ext, content] of Object.entries(outputs)) writeFileSync(join(outDir, `sample.${ext}`), content);
+if (docxBytes) writeFileSync(join(outDir, "sample-snapshots.docx"), docxBytes);
 
 console.log(`\n${passed} passed, ${failed} failed. Sample exports written to tests/output/`);
 process.exit(failed ? 1 : 0);

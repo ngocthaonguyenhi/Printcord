@@ -4,8 +4,21 @@ import {
   collectAttachments,
   summarizeAttachments,
 } from "../src/lib/attachments.js";
+import {
+  buildSnapshotsDocxSync,
+  buildSnapshotsZipSync,
+  computeDocxImageExtent,
+  readPngDimensions,
+} from "../src/lib/docx.js";
 import { escapeHtml, isJumboable, renderMarkdown, toPlainText } from "../src/lib/markdown.js";
 import { FORMATS, normalizeMessage } from "../src/lib/formatters.js";
+import { buildRenderContext } from "../src/lib/normalize.js";
+import {
+  buildDiscordDarkDividerHtml,
+  buildDiscordDarkMessageHtml,
+  planMessageSlices,
+  sanitizeXmlText,
+} from "../src/lib/snapshot.js";
 import { crc32Update, ZipWriter } from "../src/lib/zip.js";
 
 /** Runs every check. Returns { passed, failed, log: string[], outputs: { [ext]: string } }. */
@@ -337,7 +350,171 @@ export function runTests() {
     { equals: "4034b50:6054b50:5" }
   );
 
+  // --- Chat Snapshots: Discord Dark Renderer, Slicing, DOCX & PNG ZIP --------
+  // Build a real valid 1600x600 IHDR header + minimal valid 1x1 PNG test payload
+  function makeValidTinyPng(width = 1600, height = 600) {
+    // Minimal 1x1 RGBA PNG bytes with custom IHDR width/height for header parsing tests
+    const ihdr = new Uint8Array(13);
+    const iv = new DataView(ihdr.buffer);
+    iv.setUint32(0, width, false);
+    iv.setUint32(4, height, false);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    const chunk = (typeStr, data) => {
+      const type = new TextEncoder().encode(typeStr);
+      const out = new Uint8Array(12 + data.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, data.length, false);
+      out.set(type, 4);
+      out.set(data, 8);
+      const crcInput = new Uint8Array(4 + data.length);
+      crcInput.set(type, 0);
+      crcInput.set(data, 4);
+      dv.setUint32(8 + data.length, crc32Update(0, crcInput), false);
+      return out;
+    };
+    const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    // zlib store block for 1x1 RGBA (5 raw bytes: 00 31 33 38 ff) when 1x1
+    const idatData = new Uint8Array([0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, 0x00, 0x31, 0x33, 0x38, 0xff, 0x02, 0x76, 0x01, 0x9c]);
+    const cIhdr = chunk("IHDR", ihdr);
+    const cIdat = chunk("IDAT", idatData);
+    const cIend = chunk("IEND", new Uint8Array(0));
+    const total = sig.length + cIhdr.length + cIdat.length + cIend.length;
+    const png = new Uint8Array(total);
+    let p = 0;
+    for (const part of [sig, cIhdr, cIdat, cIend]) {
+      png.set(part, p);
+      p += part.length;
+    }
+    return png;
+  }
+
+  const pngA = makeValidTinyPng(1600, 640);
+  const pngB = makeValidTinyPng(1600, 480);
+  const dimsA = readPngDimensions(pngA);
+  check("snapshot: readPngDimensions parses IHDR", `${dimsA.width}x${dimsA.height}`, { equals: "1600x640" });
+  check("snapshot: readPngDimensions rejects non-PNG", String(readPngDimensions(new Uint8Array([1, 2, 3]))), { equals: "null" });
+
+  const extNormal = computeDocxImageExtent(1600, 800);
+  check("docx: 6.5in EMU extent 2:1 aspect", `${extNormal.cx}:${extNormal.cy}`, { equals: "5943600:2971800" });
+  const extTall = computeDocxImageExtent(800, 4000);
+  check("docx: tall slice capped to page height", String(extTall.cy <= 7863840 && extTall.cx < 5943600), { equals: "true" });
+
+  // Clan tag normalization + Discord Dark snapshot XHTML rendering
+  const clanMsg = normalizeMessage({
+    id: "4000000000000000001",
+    type: 0,
+    timestamp: "2024-02-10T08:46:00Z",
+    author: {
+      id: "111111111111111111",
+      username: "scarlet",
+      global_name: "Scarlet F.",
+      avatar: "abc",
+      primary_guild: { tag: "NUFC", identity_guild_id: "999999999999999999", badge: "badgehash" },
+    },
+    content: "senor por favor\u0007 ||secret||",
+    sticker_items: [{ id: "555", name: "wumpus_leaf", format_type: 1 }],
+  });
+  check("normalize: clan tag & badge url", `${clanMsg.author.clan_tag}|${clanMsg.author.clan_badge_url}`, {
+    equals: "NUFC|https://cdn.discordapp.com/clan-badges/999999999999999999/badgehash.png?size=32",
+  });
+
+  const joinMsg = normalizeMessage({
+    id: "4000000000000000002",
+    type: 7,
+    timestamp: "2024-02-10T10:11:00Z",
+    author: { id: "222222222222222222", username: "afterinsanity", global_name: "afterinsanity", avatar: null },
+    content: "",
+  });
+
+  const snapRc = buildRenderContext([clanMsg, joinMsg], exportCtx);
+  const fakeDataImg = () => "data:image/png;base64,iVBORw0KGgo=";
+  const darkClanHtml = buildDiscordDarkMessageHtml(clanMsg, { rc: snapRc, resolveImg: fakeDataImg });
+  check("snapshot dark UI: clan badge, data: sticker, spoiler sanitized, control char stripped", darkClanHtml, {
+    has: [
+      'class="snap-clan"',
+      "NUFC",
+      'class="snap-sticker" src="data:image/png;base64,iVBORw0KGgo="',
+      'class="spoiler-box">secret</span>',
+    ],
+    not: ["\u0007", "<input", "cdn.discordapp.com"],
+  });
+
+  const darkJoinHtml = buildDiscordDarkMessageHtml(joinMsg, { rc: snapRc, resolveImg: fakeDataImg });
+  check("snapshot dark UI: system join welcome + Wave to say hi! button", darkJoinHtml, {
+    has: ["afterinsanity", "Wave to say hi!", "snap-wave-btn"],
+  });
+
+  const divHtml = buildDiscordDarkDividerHtml("2024-02-10T08:46:00Z");
+  check("snapshot dark UI: date divider", divHtml, { has: ["10 February 2024", "snap-divider"] });
+  check("snapshot: sanitizeXmlText strips ANSI escape", sanitizeXmlText("hi\u001b[31mred\u0000"), { equals: "hi[31mred" });
+
+  // Smart slice planner: prevents orphaned bottom divider & promotes slice-leading continuation message
+  const planned = planMessageSlices(
+    [
+      { kind: "divider", index: 0, height: 30 },
+      { kind: "message", index: 1, height: 220, heightAsGroupStart: 220, isContinuation: false },
+      { kind: "message", index: 2, height: 200, heightAsGroupStart: 230, isContinuation: true },
+      { kind: "message", index: 3, height: 180, heightAsGroupStart: 210, isContinuation: true }, // overflows 500 -> new slice & promoted!
+      { kind: "divider", index: 4, height: 30 }, // divider + next msg (200) overflows 210+30+200 <= 500 (fits: 440)
+      { kind: "message", index: 5, height: 300, heightAsGroupStart: 300, isContinuation: false }, // 210 + 30 + 300 = 540 > 500 -> divider moves to slice 3!
+    ],
+    500
+  );
+  check(
+    "snapshot: planMessageSlices promotes continuation & prevents orphaned divider",
+    planned.map((s) => s.map((x) => `${x.index}${x.promoteToGroupStart ? "*" : ""}`).join(",")).join(" | "),
+    { equals: "0,1,2 | 3* | 4,5" }
+  );
+
+  // OpenXML .docx & snapshots .zip generation
+  const sampleFrames = [
+    {
+      bytes: makeValidTinyPng(1, 1),
+      width: 1600,
+      height: 640,
+      messageCount: 4,
+      firstTimestamp: "2024-02-10T08:46:00Z",
+      lastTimestamp: "2024-02-10T10:26:00Z",
+    },
+    {
+      bytes: makeValidTinyPng(1, 1),
+      width: 1600,
+      height: 480,
+      messageCount: 3,
+      firstTimestamp: "2024-02-10T13:32:00Z",
+      lastTimestamp: "2024-02-10T15:55:00Z",
+    },
+  ];
+  const docxBytes = buildSnapshotsDocxSync(sampleFrames, exportCtx, { modeLabel: "Discord Dark UI" });
+  const dView = new DataView(docxBytes.buffer);
+  const docxText = new TextDecoder("utf-8", { fatal: false }).decode(docxBytes);
+  check(
+    "docx: valid PKZIP + 9 OpenXML entries (7 XML + 2 PNGs) + Google Docs DrawingML",
+    `${dView.getUint32(0, true).toString(16)}:${dView.getUint32(docxBytes.length - 22, true).toString(16)}:${dView.getUint16(docxBytes.length - 12, true)}`,
+    { equals: "4034b50:6054b50:9" }
+  );
+  check("docx: contains Content_Types, document.xml, rels, and snapshot PNGs", docxText, {
+    has: [
+      "[Content_Types].xml",
+      "word/document.xml",
+      "word/_rels/document.xml.rels",
+      "word/media/snapshot_0001.png",
+      "word/media/snapshot_0002.png",
+      "Test Server / #general (snapshot ver.)",
+      'r:embed="rIdImg1"',
+      'r:embed="rIdImg2"',
+      'cx="5943600"',
+    ],
+  });
+
+  const snapZipBytes = buildSnapshotsZipSync(sampleFrames, exportCtx);
+  const szText = new TextDecoder("utf-8", { fatal: false }).decode(snapZipBytes);
+  check("snapshots zip: numbered PNGs + _index.tsv", szText, {
+    has: ["snapshots/snapshot_0001.png", "snapshots/snapshot_0002.png", "snapshots/_index.tsv", "1600\t640"],
+  });
+
   const outputs = {};
   for (const fmt of Object.values(FORMATS)) outputs[fmt.ext] = fmt.render(messages, exportCtx);
-  return { passed, failed, log, outputs, zipBytes };
+  return { passed, failed, log, outputs, zipBytes, docxBytes };
 }

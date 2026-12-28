@@ -37,12 +37,28 @@
     </div>
 
     <div class="group">
-      <span class="label">Formats</span>
+      <span class="label">Formats &amp; Snapshots</span>
       <div class="tiles">
         <label class="tile"><input type="checkbox" name="format" value="html" checked><span class="tile-body"><b>HTML</b><small>Chat page</small></span></label>
         <label class="tile"><input type="checkbox" name="format" value="json" checked><span class="tile-body"><b>JSON</b><small>Full data</small></span></label>
         <label class="tile"><input type="checkbox" name="format" value="csv"><span class="tile-body"><b>CSV</b><small>Spreadsheet</small></span></label>
         <label class="tile"><input type="checkbox" name="format" value="txt"><span class="tile-body"><b>TXT</b><small>Plain text</small></span></label>
+        <label class="tile"><input type="checkbox" name="snap" value="docx"><span class="tile-body"><b>DOCX</b><small>Google Docs</small></span></label>
+        <label class="tile"><input type="checkbox" name="snap" value="png"><span class="tile-body"><b>PNG</b><small>Snapshots .zip</small></span></label>
+      </div>
+      <div id="snap-options" class="snap-opts" hidden>
+        <span class="sub">Snapshot source</span>
+        <div class="seg" role="radiogroup" aria-label="Snapshot capture mode">
+          <label title="Render Discord Dark chat screenshots from API data in background"><input type="radio" name="smode" value="api" checked><span>API Dark UI</span></label>
+          <label title="Auto-scroll and capture 100% live pixels from the open Discord tab"><input type="radio" name="smode" value="capture"><span>Live Screen 100%</span></label>
+        </div>
+        <div id="snap-dir-wrap" class="snap-dir" hidden>
+          <span class="sub">Scroll</span>
+          <div class="seg" role="radiogroup" aria-label="Live capture scroll direction">
+            <label title="Capture from newest backwards and order oldest-first automatically"><input type="radio" name="sdir" value="up" checked><span>Newest → older</span></label>
+            <label title="Capture from your current scroll position downwards"><input type="radio" name="sdir" value="down"><span>Current view ↓</span></label>
+          </div>
+        </div>
       </div>
     </div>
 

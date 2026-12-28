@@ -7,15 +7,19 @@ import {
   MEDIA_CATEGORIES,
   summarizeAttachments,
 } from "../src/lib/attachments.js";
+import { buildSnapshotsDocx, buildSnapshotsZip } from "../src/lib/docx.js";
 import { FORMATS, normalizeChannel, normalizeMessage } from "../src/lib/formatters.js";
 import { channelUrl, toHTML } from "../src/lib/html.js";
+import { captureLiveDiscordSnapshots } from "../src/lib/live_capture.js";
 import { guildIconUrl, isSystemMessage } from "../src/lib/normalize.js";
+import { renderApiSnapshots } from "../src/lib/snapshot.js";
 import { formatDateTime, isSnowflake, pad2, sanitizeFilename, snowflakeToMs } from "../src/lib/util.js";
 import { formatBytes, formatDuration, setIcon } from "../src/ui/dom.js";
 
 const $ = (id) => document.getElementById(id);
 const PREVIEW_LIMIT = 200;
 const PREVIEW_INTERVAL_MS = 1500;
+const SNAPSHOT_PREVIEW_LIMIT = 120;
 
 const ICON_PAUSE = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14"/><path d="M15 5v14"/></svg><span>Pause</span>';
 const ICON_RESUME = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5v14l11-7z"/></svg><span>Resume</span>';
@@ -38,10 +42,21 @@ const state = {
   pausedAt: null,
   pausedTotal: 0,
   previewTimer: null,
+  previewView: "chat", // "chat" | "snaps"
   files: new Map(), // key -> { li, url }
-  blobCache: new Map(), // url -> Blob (reused across ZIP / Bundle downloads)
+  blobCache: new Map(), // url -> Blob (reused across ZIP / Bundle / Snapshots)
   mediaController: null,
   mediaBusy: false,
+  snapController: null,
+  snapBusy: false,
+  snapCache: {
+    key: null,
+    mode: null,
+    frames: [],
+    bytes: 0,
+    partial: false,
+  },
+  snapPreviewUrls: [],
 };
 
 // ---------------------------------------------------------------------------
@@ -58,6 +73,11 @@ function parseParams() {
   const formats = (rawFormats === null ? "html" : rawFormats)
     .split(",")
     .filter((f) => Object.prototype.hasOwnProperty.call(FORMATS, f));
+  const snapFormats = (p.get("snaps") || "")
+    .split(",")
+    .filter((s) => s === "docx" || s === "png");
+  const snapMode = p.get("smode") === "capture" ? "capture" : "api";
+  const snapDir = p.get("sdir") === "down" ? "down" : "up";
   const rawMtypes = p.get("mtypes");
   const mediaTypes =
     rawMtypes === null ? [...MEDIA_CATEGORIES] : rawMtypes.split(",").filter((c) => MEDIA_CATEGORIES.includes(c));
@@ -69,12 +89,17 @@ function parseParams() {
   if (!Number.isInteger(tabId)) throw new Error("Missing tab id.");
   if (!isSnowflake(channelId)) throw new Error("Invalid channel id.");
   if (guildId !== "@me" && !isSnowflake(guildId)) throw new Error("Invalid server id.");
-  if (formats.length === 0 && !saveMedia) throw new Error("No export format selected.");
+  if (formats.length === 0 && snapFormats.length === 0 && !saveMedia) {
+    throw new Error("No export format selected.");
+  }
   return {
     tabId,
     guildId,
     channelId,
     formats,
+    snapFormats,
+    snapMode,
+    snapDir,
     afterMs: num("after"),
     beforeMs: num("before"),
     limit: num("limit") || 0,
@@ -240,7 +265,7 @@ function timestampForFilename(d = new Date()) {
 }
 
 // ---------------------------------------------------------------------------
-// Downloads
+// Downloads & Snapshot controls
 // ---------------------------------------------------------------------------
 
 function selectedMediaFilter() {
@@ -249,13 +274,68 @@ function selectedMediaFilter() {
   return { categories, includeEmbeds };
 }
 
+function selectedSnapMode() {
+  const checked = document.querySelector('input[name="smode"]:checked');
+  return checked ? checked.value : "api";
+}
+
+function selectedSnapDirection() {
+  const checked = document.querySelector('input[name="sdir"]:checked');
+  return checked ? checked.value : "up";
+}
+
+function selectedMaxFrames() {
+  return Math.max(0, Math.floor(Number($("snap-max-frames").value) || 0));
+}
+
+function currentSnapCacheKey(mode) {
+  if (mode === "api") {
+    return `api:${state.normalized.length}:${state.phase}`;
+  }
+  return `capture:${selectedSnapDirection()}:${selectedMaxFrames()}`;
+}
+
+function syncSnapUi() {
+  const mode = selectedSnapMode();
+  $("snap-live-opts").hidden = mode !== "capture";
+  const hasCachedLive =
+    mode === "capture" &&
+    state.snapCache.frames.length > 0 &&
+    state.snapCache.key === currentSnapCacheKey("capture");
+  $("snap-recapture").hidden = !hasCachedLive || state.snapBusy;
+  updateDownloadButtons();
+}
+
 function updateDownloadButtons() {
   const has = state.normalized.length > 0;
+  const busy = state.mediaBusy || state.snapBusy;
+
   for (const btn of document.querySelectorAll(".dl")) btn.disabled = !has;
   $("dl-links").disabled = !has || state.attachments === 0;
   $("dl-links-label").textContent = state.attachments
     ? `Attachment links (${state.attachments.toLocaleString()}) · .txt`
     : "Attachment links (.txt)";
+
+  // Snapshot buttons: API mode requires fetched messages; Live Screen mode works anytime ctx is loaded
+  const snapMode = selectedSnapMode();
+  const canSnap = !busy && (snapMode === "capture" ? Boolean(state.ctx) : has);
+  $("dl-snap-docx").disabled = !canSnap;
+  $("dl-snap-zip").disabled = !canSnap;
+
+  const cachedHit =
+    state.snapCache.frames.length > 0 && state.snapCache.key === currentSnapCacheKey(snapMode);
+  if (cachedHit) {
+    const n = state.snapCache.frames.length.toLocaleString();
+    $("snap-summary").textContent = `${n} snapshots cached · ${formatBytes(state.snapCache.bytes)}`;
+    $("dl-snap-docx-label").textContent = `Google Docs (${n}) · .docx`;
+    $("dl-snap-zip-label").textContent = `Snapshots (${n}) · .zip`;
+  } else {
+    $("snap-summary").textContent =
+      snapMode === "capture" ? "Auto-scrolls Discord tab" : "Discord Dark + embeds";
+    $("dl-snap-docx-label").textContent = "Google Docs (.docx)";
+    $("dl-snap-zip-label").textContent = "Snapshots (.zip)";
+  }
+  $("snap-recapture").hidden = !(snapMode === "capture" && cachedHit && !busy);
 
   if (has) {
     const sum = summarizeAttachments(state.normalized);
@@ -272,8 +352,8 @@ function updateDownloadButtons() {
     const countLabel = matching.length ? `${matching.length.toLocaleString()}` : "0";
     const sizeLabel = knownBytes > 0 ? ` · ${formatBytes(knownBytes)}` : "";
 
-    $("dl-media").disabled = state.mediaBusy || matching.length === 0;
-    $("dl-bundle").disabled = state.mediaBusy || (matching.length === 0 && (!state.opts || state.opts.formats.length === 0));
+    $("dl-media").disabled = busy || matching.length === 0;
+    $("dl-bundle").disabled = busy || (matching.length === 0 && (!state.opts || state.opts.formats.length === 0));
     $("dl-media-label").textContent = matching.length ? `Attachments (${countLabel}${sizeLabel})` : "Attachments (.zip)";
     $("dl-bundle-label").textContent = matching.length ? `Offline Bundle (${countLabel})` : "Offline Bundle (.zip)";
   } else {
@@ -334,8 +414,146 @@ function downloadFormat(key) {
   saveFile(key, content, `${state.baseName}.${fmt.ext}`, fmt.mime, fmt.ext.toUpperCase());
 }
 
+// ---------------------------------------------------------------------------
+// Chat Snapshots task (.docx for Google Docs + .zip of PNG strips)
+// ---------------------------------------------------------------------------
+
+async function runSnapshotTask(targets, { forceFresh = false } = {}) {
+  if (state.snapBusy || state.mediaBusy || !state.ctx) return;
+  const requested = Array.isArray(targets) ? targets : [targets];
+  if (!requested.length) return;
+
+  const mode = selectedSnapMode();
+  if (mode === "api" && !state.normalized.length) return;
+
+  const cacheKey = currentSnapCacheKey(mode);
+  const canReuse =
+    !forceFresh &&
+    state.snapCache.frames.length > 0 &&
+    state.snapCache.key === cacheKey;
+
+  state.snapBusy = true;
+  state.snapController = new AbortController();
+  updateDownloadButtons();
+
+  const box = $("snap-box");
+  box.hidden = false;
+  $("snap-cancel").disabled = false;
+  $("snap-bar").classList.remove("indeterminate");
+
+  try {
+    let frames = state.snapCache.frames;
+    let totalBytes = state.snapCache.bytes;
+    let partialSnap = state.snapCache.partial;
+
+    if (!canReuse) {
+      frames = [];
+      totalBytes = 0;
+      partialSnap = false;
+      $("snap-bar-fill").style.width = "0%";
+      $("snap-pct").textContent = "0%";
+
+      if (mode === "api") {
+        const messages = chronological();
+        $("snap-status").textContent = `Loading embedded images & avatars…`;
+        const res = await renderApiSnapshots(messages, exportContext(), {
+          blobCache: state.blobCache,
+          signal: state.snapController.signal,
+          waitWhilePaused,
+          onProgress: ({ phase, done, total, frames: frameCount, bytes }) => {
+            const pct = total ? Math.round((done * 100) / total) : 0;
+            $("snap-bar-fill").style.width = `${pct}%`;
+            $("snap-pct").textContent = `${pct}%`;
+            $("snap-status").textContent =
+              phase === "assets"
+                ? `Fetching embedded media… (${frameCount} slices · ${formatBytes(bytes)})`
+                : `Rendering Discord Dark slice ${frameCount} (${done.toLocaleString()} / ${total.toLocaleString()} msgs · ${formatBytes(bytes)})…`;
+          },
+        });
+        frames = res.frames;
+        totalBytes = res.bytes;
+        partialSnap = res.aborted;
+      } else {
+        $("snap-bar").classList.add("indeterminate");
+        $("snap-pct").textContent = "LIVE";
+        $("snap-status").textContent = "Focusing Discord tab & capturing live chat frames…";
+        const res = await captureLiveDiscordSnapshots({
+          tabId: state.opts.tabId,
+          expectedChannelId: state.opts.channelId,
+          direction: selectedSnapDirection(),
+          afterMs: state.opts.afterMs,
+          beforeMs: state.opts.beforeMs,
+          limit: state.opts.limit,
+          maxFrames: selectedMaxFrames(),
+          signal: state.snapController.signal,
+          waitWhilePaused,
+          onProgress: ({ frames: frameCount, messages: msgCount, bytes }) => {
+            $("snap-pct").textContent = `#${frameCount}`;
+            $("snap-status").textContent = `Captured ${frameCount} frames (${msgCount.toLocaleString()} msgs · ${formatBytes(bytes)})…`;
+          },
+        });
+        $("snap-bar").classList.remove("indeterminate");
+        frames = res.frames;
+        totalBytes = res.bytes;
+        partialSnap = res.aborted;
+      }
+
+      if (!frames.length) {
+        $("snap-status").textContent = partialSnap
+          ? "Snapshot capture cancelled."
+          : "No messages found to snapshot.";
+        return;
+      }
+
+      state.snapCache = {
+        key: partialSnap ? null : cacheKey,
+        mode,
+        frames,
+        bytes: totalBytes,
+        partial: partialSnap,
+      };
+      renderSnapshotPreview(frames, mode, partialSnap);
+    }
+
+    $("snap-cancel").disabled = true;
+    $("snap-bar-fill").style.width = "100%";
+    $("snap-pct").textContent = "100%";
+    $("snap-status").textContent = `Packaging ${frames.length.toLocaleString()} snapshots…`;
+
+    const ctx = {
+      ...exportContext(),
+      partial: exportContext().partial || partialSnap,
+    };
+    const modeLabel = mode === "capture" ? "100% Live Screen" : "Discord Dark UI";
+
+    if (requested.includes("docx")) {
+      const docxBlob = await buildSnapshotsDocx(frames, ctx, { modeLabel, partial: partialSnap });
+      saveBlob("snap-docx", docxBlob, `${state.baseName} - snapshots.docx`, "DOCX");
+    }
+    if (requested.includes("png")) {
+      const zipBlob = await buildSnapshotsZip(frames, ctx, { partial: partialSnap });
+      saveBlob("snap-zip", zipBlob, `${state.baseName} - snapshots.zip`, "PNGS");
+    }
+
+    const notes = [`${frames.length.toLocaleString()} snapshots (${formatBytes(totalBytes)})`];
+    if (partialSnap) notes.push("stopped early");
+    $("snap-status").textContent = `Saved ${notes.join(" · ")}.`;
+  } catch (err) {
+    $("snap-bar").classList.remove("indeterminate");
+    $("snap-status").textContent = `Snapshot error: ${err && err.message ? err.message : err}`;
+  } finally {
+    state.snapBusy = false;
+    state.snapController = null;
+    updateDownloadButtons();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Attachments task
+// ---------------------------------------------------------------------------
+
 async function runMediaTask(mode) {
-  if (state.mediaBusy || !state.normalized.length) return;
+  if (state.mediaBusy || state.snapBusy || !state.normalized.length) return;
   const messages = chronological();
   const items = collectAttachments(messages, selectedMediaFilter());
   if (mode === "attachments" && items.length === 0) return;
@@ -423,8 +641,73 @@ function downloadAttachmentLinks() {
 }
 
 // ---------------------------------------------------------------------------
-// Preview
+// Preview (Chat HTML + Google-Docs-styled stacked Snapshots preview)
 // ---------------------------------------------------------------------------
+
+function setPreviewView(view) {
+  state.previewView = view === "snaps" ? "snaps" : "chat";
+  $("tab-chat").classList.toggle("active", state.previewView === "chat");
+  $("tab-snaps").classList.toggle("active", state.previewView === "snaps");
+
+  const hasChat = state.normalized.length > 0;
+  const hasSnaps = state.snapPreviewUrls.length > 0;
+
+  if (state.previewView === "snaps" && hasSnaps) {
+    $("snap-preview").hidden = false;
+    $("preview").hidden = true;
+    $("preview-empty").hidden = true;
+  } else {
+    $("snap-preview").hidden = true;
+    $("preview").hidden = !hasChat;
+    $("preview-empty").hidden = hasChat;
+  }
+}
+
+function renderSnapshotPreview(frames, mode, partial) {
+  for (const url of state.snapPreviewUrls) URL.revokeObjectURL(url);
+  state.snapPreviewUrls = [];
+
+  const pane = $("snap-preview");
+  pane.textContent = "";
+  if (!frames || !frames.length || !state.ctx) return;
+
+  const sheet = document.createElement("div");
+  sheet.className = "snap-doc-sheet";
+
+  const h2 = document.createElement("h2");
+  h2.className = "snap-doc-title";
+  const channelLabel = state.ctx.guild ? `#${state.ctx.channel.name}` : state.ctx.channel.name;
+  h2.textContent = `${state.ctx.guild ? state.ctx.guild.name + " / " : ""}${channelLabel} (snapshot ver.)`;
+
+  const sub = document.createElement("p");
+  sub.className = "snap-doc-sub";
+  const shown = Math.min(frames.length, SNAPSHOT_PREVIEW_LIMIT);
+  const modeText = mode === "capture" ? "100% Live Screen" : "Discord Dark UI";
+  sub.textContent =
+    frames.length > shown
+      ? `Showing first ${shown} of ${frames.length.toLocaleString()} snapshots · ${modeText}${partial ? " · partial" : ""}`
+      : `${frames.length.toLocaleString()} snapshot${frames.length === 1 ? "" : "s"} · ${modeText}${partial ? " · partial" : ""}`;
+
+  const rows = document.createElement("div");
+  rows.className = "snap-doc-rows";
+
+  for (let i = 0; i < shown; i++) {
+    const url = URL.createObjectURL(frames[i].blob);
+    state.snapPreviewUrls.push(url);
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = `Snapshot ${i + 1}`;
+    img.loading = "lazy";
+    rows.appendChild(img);
+  }
+
+  sheet.append(h2, sub, rows);
+  pane.appendChild(sheet);
+
+  $("tab-snaps").textContent = `Snapshots (${frames.length.toLocaleString()})`;
+  $("preview-tabs").hidden = false;
+  setPreviewView("snaps");
+}
 
 function schedulePreview() {
   if (state.previewTimer) return;
@@ -451,12 +734,12 @@ function renderPreview() {
   }
   const total = state.normalized.length;
   if (!total || !state.ctx) return;
-  // The oldest messages fetched so far: during the export this is the batch that just arrived,
-  // once finished it is the beginning of the conversation.
   const slice = state.normalized.slice(-PREVIEW_LIMIT).reverse();
   $("preview").srcdoc = toHTML(slice, exportContext(), { embedded: true, theme: currentTheme() });
-  $("preview").hidden = false;
-  $("preview-empty").hidden = true;
+  if (state.previewView === "chat") {
+    $("preview").hidden = false;
+    $("preview-empty").hidden = true;
+  }
 
   const shown = slice.length.toLocaleString();
   const all = total.toLocaleString();
@@ -520,6 +803,25 @@ function bindControls() {
   for (const btn of document.querySelectorAll(".dl")) {
     btn.addEventListener("click", () => downloadFormat(btn.dataset.format));
   }
+  for (const radio of document.querySelectorAll('input[name="smode"]')) {
+    radio.addEventListener("change", syncSnapUi);
+  }
+  for (const radio of document.querySelectorAll('input[name="sdir"]')) {
+    radio.addEventListener("change", updateDownloadButtons);
+  }
+  $("snap-max-frames").addEventListener("input", updateDownloadButtons);
+  $("dl-snap-docx").addEventListener("click", () => runSnapshotTask(["docx"]));
+  $("dl-snap-zip").addEventListener("click", () => runSnapshotTask(["png"]));
+  $("snap-recapture").addEventListener("click", () => runSnapshotTask(["docx"], { forceFresh: true }));
+  $("snap-cancel").addEventListener("click", () => {
+    if (state.snapController) {
+      $("snap-cancel").disabled = true;
+      state.snapController.abort();
+    }
+  });
+  $("tab-chat").addEventListener("click", () => setPreviewView("chat"));
+  $("tab-snaps").addEventListener("click", () => setPreviewView("snaps"));
+
   for (const box of document.querySelectorAll('input[name="mtype"]')) {
     box.addEventListener("change", updateDownloadButtons);
   }
@@ -534,7 +836,7 @@ function bindControls() {
   });
   $("dl-links").addEventListener("click", downloadAttachmentLinks);
   window.addEventListener("beforeunload", (event) => {
-    if (state.phase === "running" || state.phase === "paused" || state.mediaBusy) {
+    if (state.phase === "running" || state.phase === "paused" || state.mediaBusy || state.snapBusy) {
       event.preventDefault();
       event.returnValue = "";
     }
@@ -606,10 +908,16 @@ async function main() {
     const btn = document.querySelector(`.dl[data-format="${key}"]`);
     if (btn) btn.classList.add("selected");
   }
+  const modeRadio = document.querySelector(`input[name="smode"][value="${opts.snapMode}"]`);
+  if (modeRadio) modeRadio.checked = true;
+  const dirRadio = document.querySelector(`input[name="sdir"][value="${opts.snapDir}"]`);
+  if (dirRadio) dirRadio.checked = true;
+
   for (const box of document.querySelectorAll('input[name="mtype"]')) {
     box.checked = opts.mediaTypes.includes(box.value);
   }
   $("include-embeds").checked = opts.includeEmbeds;
+  syncSnapUi();
   $("range").textContent = describeRange(opts);
   $("bar").classList.add("indeterminate");
 
@@ -622,6 +930,24 @@ async function main() {
     `${state.ctx.guild ? state.ctx.guild.name + " - " : ""}${state.ctx.channel.name} - ${timestampForFilename()}`
   );
   state.startedAt = Date.now();
+
+  // Fast path: user requested ONLY Live Screen 100% snapshots without API message history
+  const needsApiMessages = opts.formats.length > 0 || opts.saveMedia || (opts.snapFormats.length > 0 && opts.snapMode === "api");
+  if (!needsApiMessages) {
+    setProgress(1);
+    setPhase("done");
+    $("preview-empty").querySelector(".spinner").classList.add("still");
+    $("preview-empty").querySelector("span").textContent = "Live screen snapshots will appear here once captured.";
+    if (opts.auto && opts.snapFormats.length > 0) {
+      setStatus("Capturing live Discord screen snapshots…", "done");
+      await runSnapshotTask(opts.snapFormats);
+      setStatus("Done - live screen snapshots exported.", "done");
+    } else {
+      setStatus("Ready to capture live screen snapshots. Click Google Docs (.docx) or Snapshots (.zip) below.", "done");
+    }
+    return;
+  }
+
   setPhase("running");
   setStatus("Fetching messages…");
 
@@ -657,6 +983,12 @@ async function finish() {
 
   const count = state.normalized.length;
   if (!count) {
+    if (state.opts.auto && state.opts.snapFormats.length > 0 && state.opts.snapMode === "capture") {
+      setStatus("Capturing live Discord screen snapshots…", "done");
+      await runSnapshotTask(state.opts.snapFormats);
+      setStatus("Done - live screen snapshots exported.", "done");
+      return;
+    }
     setStatus("No messages found for this channel and time range.", "done");
     $("preview-empty").hidden = false;
     $("preview-empty").querySelector(".spinner").classList.add("still");
@@ -667,18 +999,29 @@ async function finish() {
 
   const what = `${count.toLocaleString()} messages${state.partial ? " (partial)" : ""}`;
   if (state.opts.auto) {
+    let handledFormatsInBundle = false;
     if (state.opts.saveMedia) {
       const matching = collectAttachments(chronological(), selectedMediaFilter());
       if (matching.length > 0) {
         setStatus(`Messages fetched (${what}). Archiving ${matching.length.toLocaleString()} attachments…`, "done");
         await runMediaTask(state.opts.formats.length ? "bundle" : "attachments");
-        setStatus(`Done - ${what} and attachments archived.`, "done");
-        return;
+        handledFormatsInBundle = state.opts.formats.length > 0;
       }
     }
-    for (const key of state.opts.formats) downloadFormat(key);
+    if (!handledFormatsInBundle) {
+      for (const key of state.opts.formats) downloadFormat(key);
+    }
+    if (state.opts.snapFormats.length > 0) {
+      setStatus(`Messages fetched (${what}). Generating chat snapshots…`, "done");
+      await runSnapshotTask(state.opts.snapFormats);
+    }
   }
-  setStatus(state.opts.auto ? `Done - ${what} exported and downloaded.` : `Done - ${what} ready. Pick a format below to download.`, "done");
+  setStatus(
+    state.opts.auto
+      ? `Done - ${what} exported and downloaded.`
+      : `Done - ${what} ready. Pick a format or snapshot option below to download.`,
+    "done"
+  );
 }
 
 main().catch((err) => {

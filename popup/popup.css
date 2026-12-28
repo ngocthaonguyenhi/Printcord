@@ -32,7 +32,10 @@ form { display: flex; flex-direction: column; gap: 14px; }
 }
 
 /* format tiles */
-.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+
+.snap-opts { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.snap-dir { display: grid; grid-template-columns: 42px 1fr; align-items: center; gap: 8px; margin-top: 2px; }
 .tile { position: relative; display: flex; cursor: pointer; }
 .tile input { position: absolute; opacity: 0; pointer-events: none; }
 .tile-body {

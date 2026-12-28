@@ -30,13 +30,24 @@ export function avatarUrl(user) {
 
 export function normalizeUser(u) {
   if (!u) return null;
-  return {
+  const clan = u.primary_guild || u.clan || null;
+  const clanTag = clan && typeof clan.tag === "string" && clan.tag.trim() ? clan.tag.trim() : null;
+  const clanBadge =
+    clanTag && clan.identity_guild_id && clan.badge
+      ? `${CDN}/clan-badges/${clan.identity_guild_id}/${clan.badge}.png?size=32`
+      : null;
+  const base = {
     id: u.id,
     username: u.username,
     global_name: u.global_name || null,
     bot: !!u.bot,
     avatar_url: avatarUrl(u),
   };
+  if (clanTag) {
+    base.clan_tag = clanTag;
+    base.clan_badge_url = clanBadge;
+  }
+  return base;
 }
 
 export function normalizeChannel(channel) {

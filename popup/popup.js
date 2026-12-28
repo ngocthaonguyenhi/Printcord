@@ -30,9 +30,13 @@ function showFormError(text) {
   $("form-error").hidden = !text;
 }
 
+function selectedRadio(name, fallback) {
+  const checked = document.querySelector(`input[name="${name}"]:checked`);
+  return checked ? checked.value : fallback;
+}
+
 function selectedRange() {
-  const checked = document.querySelector('input[name="range"]:checked');
-  return checked ? checked.value : "all";
+  return selectedRadio("range", "all");
 }
 
 function syncRangeUi() {
@@ -43,12 +47,29 @@ function syncMediaUi() {
   $("media-options").hidden = !$("save-media").checked;
 }
 
+function syncSnapUi() {
+  const hasSnap = document.querySelectorAll('input[name="snap"]:checked').length > 0;
+  $("snap-options").hidden = !hasSnap;
+  $("snap-dir-wrap").hidden = !hasSnap || selectedRadio("smode", "api") !== "capture";
+}
+
 async function loadSettings() {
   try {
     const { [SETTINGS_KEY]: s } = await chrome.storage.local.get(SETTINGS_KEY);
     if (!s) return;
     if (Array.isArray(s.formats)) {
       for (const box of document.querySelectorAll('input[name="format"]')) box.checked = s.formats.includes(box.value);
+    }
+    if (Array.isArray(s.snapFormats)) {
+      for (const box of document.querySelectorAll('input[name="snap"]')) box.checked = s.snapFormats.includes(box.value);
+    }
+    if (typeof s.snapMode === "string") {
+      const radio = document.querySelector(`input[name="smode"][value="${CSS.escape(s.snapMode)}"]`);
+      if (radio) radio.checked = true;
+    }
+    if (typeof s.snapDir === "string") {
+      const radio = document.querySelector(`input[name="sdir"][value="${CSS.escape(s.snapDir)}"]`);
+      if (radio) radio.checked = true;
     }
     if (Number.isFinite(s.limit)) $("limit").value = String(s.limit);
     if (typeof s.auto === "boolean") $("auto").checked = s.auto;
@@ -140,11 +161,14 @@ async function main() {
   await loadSettings();
   syncRangeUi();
   syncMediaUi();
+  syncSnapUi();
   $("state").hidden = true;
   $("form").hidden = false;
   describeTarget(response.token, loc);
 
   for (const radio of document.querySelectorAll('input[name="range"]')) radio.addEventListener("change", syncRangeUi);
+  for (const box of document.querySelectorAll('input[name="snap"]')) box.addEventListener("change", syncSnapUi);
+  for (const radio of document.querySelectorAll('input[name="smode"]')) radio.addEventListener("change", syncSnapUi);
   $("save-media").addEventListener("change", syncMediaUi);
   for (const el of document.querySelectorAll("input")) {
     el.addEventListener("input", () => showFormError(""));
@@ -154,10 +178,16 @@ async function main() {
   $("form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const formats = [...document.querySelectorAll('input[name="format"]:checked')].map((b) => b.value);
+    const snapFormats = [...document.querySelectorAll('input[name="snap"]:checked')].map((b) => b.value);
+    const snapMode = selectedRadio("smode", "api");
+    const snapDir = selectedRadio("sdir", "up");
     const saveMedia = $("save-media").checked;
     const mediaTypes = [...document.querySelectorAll('input[name="mtype"]:checked')].map((b) => b.value);
     const includeEmbeds = $("include-embeds").checked;
-    if (formats.length === 0 && !saveMedia) return showFormError("Pick at least one format or enable attachment archiving.");
+
+    if (formats.length === 0 && snapFormats.length === 0 && !saveMedia) {
+      return showFormError("Pick at least one format/snapshot or enable attachment archiving.");
+    }
     if (saveMedia && mediaTypes.length === 0 && !includeEmbeds) {
       return showFormError("Pick at least one attachment type (Images, Videos, Audio, Files, or Embeds).");
     }
@@ -178,7 +208,7 @@ async function main() {
 
     $("submit").disabled = true;
     await chrome.storage.local.set({
-      [SETTINGS_KEY]: { formats, limit, auto, range, saveMedia, mediaTypes, includeEmbeds },
+      [SETTINGS_KEY]: { formats, snapFormats, snapMode, snapDir, limit, auto, range, saveMedia, mediaTypes, includeEmbeds },
     });
 
     const params = new URLSearchParams({
@@ -186,6 +216,9 @@ async function main() {
       guildId: loc.guildId,
       channelId: loc.channelId,
       formats: formats.join(","),
+      snaps: snapFormats.join(","),
+      smode: snapMode,
+      sdir: snapDir,
       limit: String(limit),
       auto: auto ? "1" : "0",
       media: saveMedia ? "1" : "0",
