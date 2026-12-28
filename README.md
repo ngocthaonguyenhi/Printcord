@@ -1,6 +1,6 @@
 # Message Exporter for Discord
 
-An open-source (MPL-2.0), local-only Chrome/Edge/Brave extension that exports messages, **attachments** (images, videos, audio, files), and **chat snapshots (screenshots)** from a Discord channel or DM to **HTML**, **JSON**, **CSV**, **TXT**, **Google Docs / Word (`.docx`)**, **PNG Snapshot Archives (`.zip`)**, and **Offline ZIP Bundles**.
+An open-source (MPL-2.0), local-only **Chrome / Edge / Brave / Firefox / Safari** WebExtension that exports messages, **attachments** (images, videos, audio, files), and **chat snapshots (screenshots)** from a Discord channel or DM to **HTML**, **JSON**, **CSV**, **TXT**, **Google Docs / Word (`.docx`)**, **PNG Snapshot Archives (`.zip`)**, and **Offline ZIP Bundles**.
 
 - **100% local & zero telemetry**: no build step, no external dependencies, no accounts, no analytics, no paywall.
 - **Minimal permissions**: only `storage` (remember your preferences) and `activeTab` (for optional 100% live screen snapshot capture) plus `discord.com` and Discord's media CDNs (`cdn.discordapp.com`, `media.discordapp.net`) to archive attachments directly on your machine.
@@ -31,36 +31,46 @@ An open-source (MPL-2.0), local-only Chrome/Edge/Brave extension that exports me
   - Hero summary card with server/channel icon, topic, date span, stat chips, and collapsible **Participants** breakdown.
   - Rich rendering for replies, markdown, code blocks, mentions, custom/jumbo emojis, spoilers, polls, forwarded messages, embeds, attachments, stickers, reactions, and print-ready styles.
 
-## Install (developer mode)
+## Install (Chrome / Edge / Brave, Firefox & Safari)
 
-1. Download or clone this repository.
+### Chrome / Edge / Brave (`.zip`, unpacked, or `.crx`)
+1. Run `python3 scripts/package.py` (or clone this repository).
 2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
 3. Enable **Developer mode**.
-4. Click **Load unpacked** and select this repository folder.
-5. Reload any open Discord tabs.
+4. Click **Load unpacked** and select this repository folder (or unzip `dist/latest/chromium/discord-message-exporter-<version>-chromium.zip`).
+5. *(Optional `.crx`)*: `dist/latest/chromium/discord-message-exporter-<version>-chromium.crx` is a signed **CRX3** package suitable for Chromium / Linux / Brave / enterprise policy self-hosting (note: Chrome Stable on Windows/macOS restricts `.crx` installs outside the Web Store; use **Load unpacked** there).
+6. Reload any open Discord tabs.
 
-Requires Chromium 111 or newer.
+### Firefox (`.xpi`)
+1. Run `python3 scripts/package.py` to generate `dist/latest/firefox/discord-message-exporter-<version>-firefox.xpi` (Firefox 128+ MV3).
+2. **Temporary / Developer load**: open `about:debugging` → **This Firefox** → **Load Temporary Add-on…** → pick `dist/latest/firefox/discord-message-exporter-<version>-firefox.xpi`.
+3. **Permanent install**: on Firefox Developer Edition / Nightly / ESR / LibreWolf / Waterfox (with `xpinstall.signatures.required` set to `false` in `about:config`), open the `.xpi` directly in Firefox — or upload the `.xpi` to [AMO](https://addons.mozilla.org/developers/) for free self-distributed signing.
+
+### Safari on macOS (`.app`)
+1. Run `python3 scripts/package.py` (or `bash scripts/build_safari_macos.sh` on macOS with Xcode Command Line Tools installed) to produce **`dist/latest/safari/Message Exporter for Discord.app`**.
+   - When run on **macOS**, `package.py` automatically compiles the native `AppKit` + `SafariServices` Mach-O binaries (`swiftc`) and ad-hoc signs (`codesign`) the `.app` & `.appex` bundles.
+   - When run on **Linux/Windows**, `package.py` assembles the complete `.app` + `.appex` bundle directory (and `dist/latest/safari/discord-message-exporter-<version>-safari-app.zip`); opening it on a Mac with Xcode Command Line Tools or running `bash scripts/build_safari_macos.sh` compiles the native Mach-O binary in seconds (you can also pass `--xcode` to generate a full Xcode project via `xcrun safari-web-extension-converter`).
+2. Launch **`Message Exporter for Discord.app`** once, enable **Safari → Settings → Developer → Allow unsigned extensions**, then turn on **Message Exporter for Discord** in **Safari → Settings → Extensions**.
 
 ## Packaging & Testing
 
-Only Python 3.8+ is needed to validate and package (no Node.js or third-party packages required):
+Only Python 3.8+ (plus system `openssl` or `node` for CRX3 RSA-2048 signing) is needed to validate and build organized per-browser packages (`dist/latest/{chromium,firefox,safari}` and `dist/archive/v*/{chromium,firefox,safari}`):
 
 ```sh
-python3 scripts/package.py --check   # validate manifest, HTML refs, ES module imports & PNG sizes
-python3 scripts/package.py           # validate + build dist/discord-message-exporter-<version>.zip
-python3 scripts/make_icons.py        # regenerate icons/ (pure Python stdlib, 4x4 supersampled)
+python3 scripts/package.py --check          # validate Chromium, Firefox & Safari manifests, HTML refs, ES imports & PNGs
+python3 scripts/package.py                  # build dist/latest/{chromium,firefox,safari} (auto-archives previous latest)
+python3 scripts/package.py --with-history   # also rebuild historical v0.1.0..v0.4.0 releases into dist/archive/
+python3 scripts/package.py --key mykey.pem  # sign .crx with a custom persistent RSA-2048 PEM key
+bash scripts/build_safari_macos.sh          # on macOS: compile & sign native Mach-O .app (add --xcode for Xcode project)
+python3 scripts/make_icons.py               # regenerate icons/ (pure Python stdlib, 4x4 supersampled)
 ```
 
-To run the 96-case test suite (markdown, XSS/CSP escaping, HTML/JSON/CSV/TXT/DOCX/Snapshot formatters):
+To run the 97-case test suite (markdown, XSS/CSP escaping, HTML/JSON/CSV/TXT/DOCX/Snapshot formatters):
 
 ```sh
 node tests/run.mjs                   # with Node 18+ (also updates tests/output/sample.*)
 # Or without Node.js: serve the repo (`python3 -m http.server`) and open /tests/browser.html
 ```
-
-> [!NOTE]
-> Chrome only installs `.crx` files that come from the Web Store. To install locally,
-> use **Load unpacked** on the folder (or on the unzipped `dist/*.zip`).
 
 ## Output formats
 
@@ -101,7 +111,7 @@ This project is an independent open-source tool and is **not affiliated with, as
 
 ## Tiếng Việt
 
-Tiện ích mã nguồn mở (MPL-2.0) chạy hoàn toàn cục bộ trên trình duyệt để xuất tin nhắn, **tệp đính kèm** (ảnh, video, âm thanh, tài liệu) và **ảnh chụp đoạn chat (Chat Snapshots)** từ kênh hoặc DM trên Discord sang **HTML**, **JSON**, **CSV**, **TXT**, **Google Docs / Word (`.docx`)**, **bộ ảnh chụp PNG (`.zip`)** và **gói lưu trữ ngoại tuyến `.zip`**. Thiết kế giao diện và mã nguồn độc lập hoàn toàn (bảng màu Graphite + Teal/Sky), không liên kết hay trực thuộc Discord Inc.
+Tiện ích mã nguồn mở (MPL-2.0) chạy hoàn toàn cục bộ trên **Chrome / Edge / Brave / Firefox / Safari** để xuất tin nhắn, **tệp đính kèm** (ảnh, video, âm thanh, tài liệu) và **ảnh chụp đoạn chat (Chat Snapshots)** từ kênh hoặc DM trên Discord sang **HTML**, **JSON**, **CSV**, **TXT**, **Google Docs / Word (`.docx`)**, **bộ ảnh chụp PNG (`.zip`)** và **gói lưu trữ ngoại tuyến `.zip`**. Thiết kế giao diện và mã nguồn độc lập hoàn toàn (bảng màu Graphite + Teal/Sky), không liên kết hay trực thuộc Discord Inc.
 
 - **Xuất Chat Snapshots (`.docx` cho Google Docs + `.zip` ảnh PNG)** với **2 cơ chế**:
   - **API Dark UI**: kết xuất ngầm các dải ảnh chụp giao diện Discord Dark (`#313338`, độ phân giải 2x sắc nét) trực tiếp từ dữ liệu API — nhúng đầy đủ avatar, clan tag, lời chào hệ thống (*"Wave to say hi!"*), sticker, custom emoji, ảnh đính kèm và rich embed; tự động cắt theo ranh giới tin nhắn (không dính thanh cuộn, không cắt đôi chữ hay ảnh).
@@ -113,8 +123,11 @@ Tiện ích mã nguồn mở (MPL-2.0) chạy hoàn toàn cục bộ trên trìn
 - **Trang Export trực quan**: hỗ trợ **Pause / Resume**, **Stop** (dừng và giữ phần đã tải), thanh tiến trình cho cả tin nhắn lẫn tệp đính kèm, bộ đếm thời gian thực (tin nhắn, tệp + tổng dung lượng, người tham gia, tốc độ tải), chuyển đổi giao diện **Dark / Light** và khung **Live Preview**.
 - **File HTML xuất ra**: độc lập 100%, không dùng JavaScript (`CSP default-src 'none'`), có thanh điều hướng nhảy theo ngày (`Jump to date`), nút đổi giao diện Sáng/Tối thuần CSS, thẻ tổng quan kênh + danh sách người tham gia, hỗ trợ đầy đủ reply, embed, poll, spoiler, emoji, reaction và in ấn.
 
-**Cài đặt:** mở `chrome://extensions` → bật *Developer mode* → *Load unpacked* → chọn thư mục dự án → tải lại tab Discord (`F5`).
+**Cài đặt trên các trình duyệt:**
+- **Chrome / Edge / Brave (`dist/latest/chromium/`)**: mở `chrome://extensions` → bật *Developer mode* → *Load unpacked* → chọn thư mục dự án hoặc giải nén file `*-chromium.zip` (hoặc cài `*-chromium.crx` chuẩn CRX3 trên Chromium / Linux / Enterprise policy).
+- **Firefox (`dist/latest/firefox/`)**: mở `about:debugging` → *This Firefox* → *Load Temporary Add-on…* → chọn `*-firefox.xpi` (hoặc cài vĩnh viễn trên Firefox Developer Edition / Nightly / ESR / LibreWolf hay ký miễn phí qua AMO).
+- **Safari trên macOS (`dist/latest/safari/`)**: chạy `python3 scripts/package.py` hoặc `bash scripts/build_safari_macos.sh` trên máy Mac (có Xcode Command Line Tools) để biên dịch & ký Mach-O cho `Message Exporter for Discord.app`, mở app 1 lần rồi bật trong *Safari → Settings → Extensions* (bật *Allow unsigned extensions* trong tab *Developer*).
 
-**Đóng gói:** chạy `python3 scripts/package.py` để kiểm tra toàn bộ liên kết/module và tạo file `dist/discord-message-exporter-<version>.zip`.
+**Đóng gói & quản lý phiên bản (`dist/latest/` & `dist/archive/`):** chạy `python3 scripts/package.py` (thêm `--with-history` nếu muốn dựng lại toàn bộ các bản cũ từ Git) để xuất gọn gàng từng nhóm trình duyệt (`chromium/`, `firefox/`, `safari/`) cho bản mới nhất và các bản lưu trữ cũ.
 
 **Lưu ý:** việc dùng phiên đăng nhập cá nhân để gọi API có thể vi phạm Điều khoản Dịch vụ của Discord. Hãy tự cân nhắc rủi ro và chỉ sao lưu các cuộc trò chuyện bạn được phép truy cập.

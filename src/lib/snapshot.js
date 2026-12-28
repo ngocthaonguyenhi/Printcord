@@ -1116,11 +1116,40 @@ function collectMessageImageTasks(messages) {
   return tasks;
 }
 
-async function blobToScaledDataUrl(blob, maxDim) {
-  const bitmap = await createImageBitmap(blob);
+async function decodeBlobForCanvas(blob) {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      return {
+        source: bitmap,
+        width: bitmap.width || 64,
+        height: bitmap.height || 64,
+        close: () => bitmap.close(),
+      };
+    } catch {
+      /* fall through to HTMLImageElement for Safari format edge cases */
+    }
+  }
+  const url = URL.createObjectURL(blob);
   try {
-    let w = bitmap.width || 64;
-    let h = bitmap.height || 64;
+    const img = await loadImage(url);
+    return {
+      source: img,
+      width: img.naturalWidth || img.width || 64,
+      height: img.naturalHeight || img.height || 64,
+      close: () => URL.revokeObjectURL(url),
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
+}
+
+async function blobToScaledDataUrl(blob, maxDim) {
+  const decoded = await decodeBlobForCanvas(blob);
+  try {
+    let w = decoded.width;
+    let h = decoded.height;
     if (w > maxDim || h > maxDim) {
       const ratio = Math.min(maxDim / w, maxDim / h);
       w = Math.max(1, Math.round(w * ratio));
@@ -1130,10 +1159,10 @@ async function blobToScaledDataUrl(blob, maxDim) {
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext("2d");
-    ctx.drawImage(bitmap, 0, 0, w, h);
+    ctx.drawImage(decoded.source, 0, 0, w, h);
     return canvas.toDataURL("image/png");
   } finally {
-    bitmap.close();
+    decoded.close();
   }
 }
 
@@ -1273,6 +1302,19 @@ async function rasterizeSliceSvg(sliceEl, width, height, scale) {
   };
 }
 
+let svgForeignObjectSupported = true;
+
+function fillRoundedRect(ctx, x, y, w, h, r) {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  if (typeof ctx.roundRect === "function") {
+    ctx.roundRect(x, y, w, h, radius);
+  } else {
+    ctx.rect(x, y, w, h);
+  }
+  ctx.fill();
+}
+
 async function rasterizeSliceCanvasFallback(sliceEl, width, height, scale) {
   const outW = Math.round(width * scale);
   const outH = Math.round(height * scale);
@@ -1286,29 +1328,106 @@ async function rasterizeSliceCanvasFallback(sliceEl, width, height, scale) {
   ctx.fillStyle = "#313338";
   ctx.fillRect(0, 0, width, height);
 
-  // Paint styled boxes, images, and text nodes from measured DOM rects
-  for (const el of sliceEl.querySelectorAll(".snap-embed, .snap-file, .snap-poll, .snap-reaction, .snap-wave-btn, pre.codeblock")) {
-    const r = el.getBoundingClientRect();
-    const cs = getComputedStyle(el);
-    ctx.fillStyle = cs.backgroundColor || "#2b2d31";
-    ctx.fillRect(r.left - rootRect.left, r.top - rootRect.top, r.width, r.height);
+  // 1. Date divider horizontal lines
+  for (const div of sliceEl.querySelectorAll(".snap-divider")) {
+    const dr = div.getBoundingClientRect();
+    const span = div.querySelector("span");
+    const sr = span ? span.getBoundingClientRect() : dr;
+    const midY = dr.top - rootRect.top + dr.height / 2;
+    ctx.fillStyle = "#3f4147";
+    const leftW = Math.max(0, sr.left - dr.left);
+    const rightX = sr.right - rootRect.left;
+    const rightW = Math.max(0, dr.right - sr.right);
+    if (leftW > 2) ctx.fillRect(dr.left - rootRect.left, midY, leftW, 1);
+    if (rightW > 2) ctx.fillRect(rightX, midY, rightW, 1);
   }
 
+  // 2. Reply L-connector spines
+  for (const rep of sliceEl.querySelectorAll(".snap-reply")) {
+    const rr = rep.getBoundingClientRect();
+    const rx = rr.left - rootRect.left - 38;
+    const ry = rr.top - rootRect.top + 8;
+    ctx.strokeStyle = "#4e5058";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(rx, ry + 12);
+    ctx.lineTo(rx, ry + 4);
+    ctx.quadraticCurveTo(rx, ry, rx + 4, ry);
+    ctx.lineTo(rx + 32, ry);
+    ctx.stroke();
+  }
+
+  // 3. Blockquotes & forwarded left vertical accent bars
+  for (const bq of sliceEl.querySelectorAll("blockquote, .snap-forward")) {
+    const br = bq.getBoundingClientRect();
+    ctx.fillStyle = "#4e5058";
+    fillRoundedRect(ctx, br.left - rootRect.left, br.top - rootRect.top, 4, br.height, 2);
+  }
+
+  // 4. Cards, pills, inline code, mentions, embeds, poll bars, spoilers
+  const boxSelector = [
+    ".snap-embed",
+    ".snap-file",
+    ".snap-poll",
+    ".snap-poll-ans",
+    ".snap-poll-bar",
+    ".snap-reaction",
+    ".snap-wave-btn",
+    ".snap-clan",
+    ".snap-bot",
+    ".snap-thread",
+    ".snap-sticker-missing",
+    "pre.codeblock",
+    "code.inline",
+    ".mention",
+    ".timestamp",
+    ".spoiler-box",
+  ].join(", ");
+
+  for (const el of sliceEl.querySelectorAll(boxSelector)) {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const cs = getComputedStyle(el);
+    const x = r.left - rootRect.left;
+    const y = r.top - rootRect.top;
+    const radius = parseFloat(cs.borderTopLeftRadius || "4") || 4;
+    ctx.fillStyle = cs.backgroundColor || "#2b2d31";
+    fillRoundedRect(ctx, x, y, r.width, r.height, radius);
+
+    if (el.classList.contains("snap-embed")) {
+      ctx.fillStyle = cs.borderLeftColor || "#1e1f22";
+      fillRoundedRect(ctx, x, y, 4, r.height, 2);
+    }
+  }
+
+  // 5. Images (circular avatars, rounded attachments/embeds, stickers, emojis, blurred spoilers)
   for (const imgEl of sliceEl.querySelectorAll("img")) {
     const s = imgEl.getAttribute("src") || "";
     if (!s.startsWith("data:image/")) continue;
     try {
       const img = await loadImage(s);
       const r = imgEl.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
       const x = r.left - rootRect.left;
       const y = r.top - rootRect.top;
-      const isRound = getComputedStyle(imgEl).borderRadius === "50%";
+      const cs = getComputedStyle(imgEl);
+      const isRound = cs.borderRadius === "50%";
+      const isSpoiler = Boolean(imgEl.closest(".snap-spoiler-img"));
+      const radius = isRound ? Math.min(r.width, r.height) / 2 : parseFloat(cs.borderTopLeftRadius || "0") || 0;
+
       ctx.save();
-      if (isRound) {
+      if (radius > 0) {
         ctx.beginPath();
-        ctx.arc(x + r.width / 2, y + r.height / 2, Math.min(r.width, r.height) / 2, 0, Math.PI * 2);
+        if (isRound) {
+          ctx.arc(x + r.width / 2, y + r.height / 2, radius, 0, Math.PI * 2);
+        } else if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(x, y, r.width, r.height, radius);
+        } else {
+          ctx.rect(x, y, r.width, r.height);
+        }
         ctx.clip();
       }
+      if (isSpoiler && "filter" in ctx) ctx.filter = "blur(28px)";
       ctx.drawImage(img, x, y, r.width, r.height);
       ctx.restore();
     } catch {
@@ -1316,17 +1435,27 @@ async function rasterizeSliceCanvasFallback(sliceEl, width, height, scale) {
     }
   }
 
+  // 6. Spoiler overlay pills & video play badges on top of images
+  for (const pill of sliceEl.querySelectorAll(".snap-spoiler-pill, .snap-play")) {
+    const r = pill.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const cs = getComputedStyle(pill);
+    ctx.fillStyle = cs.backgroundColor || "rgba(0,0,0,0.72)";
+    fillRoundedRect(ctx, r.left - rootRect.left, r.top - rootRect.top, r.width, r.height, r.height / 2);
+  }
+
+  // 7. Text nodes at exact browser-shaped Range client rects (skipping hidden spoiler text)
   const walker = document.createTreeWalker(sliceEl, NodeFilter.SHOW_TEXT);
   let node = walker.nextNode();
   while (node) {
     const txt = node.nodeValue.trim();
-    if (txt && node.parentElement) {
+    if (txt && node.parentElement && !node.parentElement.closest(".spoiler-box")) {
       const range = document.createRange();
       range.selectNodeContents(node);
       const rects = range.getClientRects();
       const cs = getComputedStyle(node.parentElement);
       ctx.fillStyle = cs.color || "#dbdee1";
-      ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
       ctx.textBaseline = "top";
       if (rects.length === 1) {
         ctx.fillText(node.nodeValue.replace(/\s+/g, " "), rects[0].left - rootRect.left, rects[0].top - rootRect.top);
@@ -1603,9 +1732,15 @@ export async function renderApiSnapshots(
         const sliceHeight = Math.max(48, Math.ceil(sliceRect.height));
 
         let rendered;
-        try {
-          rendered = await rasterizeSliceSvg(measureBox, width, sliceHeight, scale);
-        } catch {
+        if (svgForeignObjectSupported) {
+          try {
+            rendered = await rasterizeSliceSvg(measureBox, width, sliceHeight, scale);
+          } catch {
+            // Safari WebKit taints <canvas> on SVG <foreignObject>; remember & use fast Canvas 2D renderer
+            svgForeignObjectSupported = false;
+            rendered = await rasterizeSliceCanvasFallback(measureBox, width, sliceHeight, scale);
+          }
+        } else {
           rendered = await rasterizeSliceCanvasFallback(measureBox, width, sliceHeight, scale);
         }
 

@@ -4,36 +4,50 @@
 // header of its own API requests. We observe that header and hand it to the
 // extension's isolated content script via window.postMessage.
 //
-// Unlike some other exporters, the token is NEVER written to the DOM
-// (e.g. as a `data-token` attribute) and is never sent anywhere except
-// discord.com.
+// Idempotent so that browsers without native MV3 `world: "MAIN"` (e.g. older
+// Safari 16.x) can safely inject it via web_accessible_resources as a fallback
+// without double-hooking on Chrome 111+, Firefox 128+, or Safari 17.4+.
 (() => {
   "use strict";
+
+  if (window.__dmeInjectActive) return;
+  try {
+    Object.defineProperty(window, "__dmeInjectActive", {
+      value: true,
+      configurable: false,
+      enumerable: false,
+      writable: false,
+    });
+  } catch (_) {
+    window.__dmeInjectActive = true;
+  }
 
   const SOURCE_INJECT = "dme-inject";
   const SOURCE_CONTENT = "dme-content";
   let lastToken = null;
 
-  function post(token) {
-    window.postMessage(
-      { source: SOURCE_INJECT, type: "token", token },
-      window.location.origin
-    );
+  function post(payload) {
+    window.postMessage({ source: SOURCE_INJECT, ...payload }, window.location.origin);
   }
 
   function report(value) {
     if (typeof value !== "string" || value.length < 20) return;
     if (value === lastToken) return;
     lastToken = value;
-    post(value);
+    post({ type: "token", token: value });
   }
 
-  // The content script may load after the first API call; let it ask again.
+  // Answer pings (used by content.js to check if MAIN world script is already active)
+  // and re-send the captured token whenever content.js asks for it.
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     const data = event.data;
-    if (data && data.source === SOURCE_CONTENT && data.type === "request-token" && lastToken) {
-      post(lastToken);
+    if (!data || data.source !== SOURCE_CONTENT) return;
+    if (data.type === "ping") {
+      post({ type: "pong" });
+      if (lastToken) post({ type: "token", token: lastToken });
+    } else if (data.type === "request-token" && lastToken) {
+      post({ type: "token", token: lastToken });
     }
   });
 

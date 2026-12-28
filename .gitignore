@@ -4,5 +4,6 @@ dist/
 __pycache__/
 *.zip
 *.crx
+*.xpi
 *.pem
 node_modules/

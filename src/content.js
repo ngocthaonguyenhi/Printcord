@@ -8,17 +8,44 @@
   "use strict";
 
   const DISCORD_EPOCH = 1420070400000n;
+  const hasBrowserApi =
+    typeof browser !== "undefined" && browser && browser.runtime && typeof browser.runtime.onMessage === "object";
+  const runtime = hasBrowserApi ? browser.runtime : chrome.runtime;
+
   let token = null;
+  let mainWorldConfirmed = false;
 
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     const data = event.data;
-    if (!data || data.source !== "dme-inject" || data.type !== "token") return;
-    if (typeof data.token === "string") token = data.token;
+    if (!data || data.source !== "dme-inject") return;
+    if (data.type === "pong") {
+      mainWorldConfirmed = true;
+    } else if (data.type === "token" && typeof data.token === "string") {
+      mainWorldConfirmed = true;
+      token = data.token;
+    }
   });
 
-  // In case inject.js already captured the token before we were listening.
-  window.postMessage({ source: "dme-content", type: "request-token" }, window.location.origin);
+  // Verify MAIN world script is active; inject fallback script tag for older Safari/Firefox if needed.
+  window.postMessage({ source: "dme-content", type: "ping" }, window.location.origin);
+  setTimeout(() => {
+    if (mainWorldConfirmed) return;
+    try {
+      const root = document.documentElement || document.head;
+      if (!root || !runtime || typeof runtime.getURL !== "function") return;
+      const script = document.createElement("script");
+      script.src = runtime.getURL("src/inject.js");
+      script.onload = () => {
+        script.remove();
+        window.postMessage({ source: "dme-content", type: "request-token" }, window.location.origin);
+      };
+      script.onerror = () => script.remove();
+      root.appendChild(script);
+    } catch (_) {
+      /* ignore */
+    }
+  }, 40);
 
   // -------------------------------------------------------------------------
   // Live Screen Capture driver (scrolls & measures message-aligned crop rects)
@@ -591,19 +618,18 @@
     };
   }
 
-  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (sender.id !== chrome.runtime.id || !message) return;
-
+  async function handleMessage(message) {
     if (message.type === "dme:get-token") {
-      sendResponse({ token });
-      return;
+      return { token };
     }
 
     if (message.type === "dme:capture-init") {
       const found = findChatScroller();
       if (!found) {
-        sendResponse({ ok: false, error: "Discord chat message list not found on this page. Make sure a text channel or DM is open." });
-        return;
+        return {
+          ok: false,
+          error: "Discord chat message list not found on this page. Make sure a text channel or DM is open.",
+        };
       }
       session = {
         direction: message.direction === "down" ? "down" : "up",
@@ -619,29 +645,54 @@
         stopClicked: false,
       };
       installCaptureOverlay();
-      sendResponse({ ok: true });
-      return;
+      return { ok: true };
     }
 
     if (message.type === "dme:capture-measure") {
-      measureAndFrame()
-        .then((res) => sendResponse(res))
-        .catch((err) => sendResponse({ status: "error", error: String(err && err.message ? err.message : err) }));
-      return true;
+      try {
+        return await measureAndFrame();
+      } catch (err) {
+        return { status: "error", error: String(err && err.message ? err.message : err) };
+      }
     }
 
     if (message.type === "dme:capture-step") {
-      commitStep()
-        .then((res) => sendResponse(res))
-        .catch((err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) }));
-      return true;
+      try {
+        return await commitStep();
+      } catch (err) {
+        return { ok: false, error: String(err && err.message ? err.message : err) };
+      }
     }
 
     if (message.type === "dme:capture-cleanup") {
       session = null;
       removeCaptureOverlay();
-      sendResponse({ ok: true });
-      return;
+      return { ok: true };
     }
-  });
+
+    return undefined;
+  }
+
+  function isTrustedSender(sender) {
+    if (!sender) return false;
+    if (sender.id && runtime && runtime.id && sender.id !== runtime.id) return false;
+    return true;
+  }
+
+  // Firefox & Safari `browser.runtime.onMessage` expects a returned Promise;
+  // Chromium `chrome.runtime.onMessage` expects `sendResponse(...)` + `return true`.
+  if (hasBrowserApi) {
+    browser.runtime.onMessage.addListener((message, sender) => {
+      if (!isTrustedSender(sender) || !message) return undefined;
+      return handleMessage(message);
+    });
+  } else {
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      if (!isTrustedSender(sender) || !message) return false;
+      handleMessage(message).then((res) => {
+        if (res !== undefined) sendResponse(res);
+      });
+      return true;
+    });
+  }
 })();

@@ -10,6 +10,7 @@ import {
   computeDocxImageExtent,
   readPngDimensions,
 } from "../src/lib/docx.js";
+import { ext } from "../src/lib/ext.js";
 import { escapeHtml, isJumboable, renderMarkdown, toPlainText } from "../src/lib/markdown.js";
 import { FORMATS, normalizeMessage } from "../src/lib/formatters.js";
 import { buildRenderContext } from "../src/lib/normalize.js";
@@ -512,6 +513,11 @@ export function runTests() {
   const szText = new TextDecoder("utf-8", { fatal: false }).decode(snapZipBytes);
   check("snapshots zip: numbered PNGs + _index.tsv", szText, {
     has: ["snapshots/snapshot_0001.png", "snapshots/snapshot_0002.png", "snapshots/_index.tsv", "1600\t640"],
+  });
+
+  // Cross-browser WebExtension wrapper safe defaults in non-extension test environments
+  check("ext wrapper: safe manifest & getURL fallbacks", `${ext.runtime.getManifest().version}|${ext.runtime.getURL("export/export.html")}`, {
+    has: ["export/export.html"],
   });
 
   const outputs = {};

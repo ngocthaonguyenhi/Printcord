@@ -1,4 +1,5 @@
 import { DiscordClient } from "../src/lib/api.js";
+import { ext } from "../src/lib/ext.js";
 import { guildIconUrl, normalizeChannel } from "../src/lib/normalize.js";
 import { setIcon } from "../src/ui/dom.js";
 import { parseChannelUrl } from "../src/lib/util.js";
@@ -55,7 +56,7 @@ function syncSnapUi() {
 
 async function loadSettings() {
   try {
-    const { [SETTINGS_KEY]: s } = await chrome.storage.local.get(SETTINGS_KEY);
+    const { [SETTINGS_KEY]: s } = await ext.storage.local.get(SETTINGS_KEY);
     if (!s) return;
     if (Array.isArray(s.formats)) {
       for (const box of document.querySelectorAll('input[name="format"]')) box.checked = s.formats.includes(box.value);
@@ -118,19 +119,19 @@ async function describeTarget(token, loc) {
 
 async function main() {
   try {
-    $("version").textContent = `v${chrome.runtime.getManifest().version} · local-only`;
+    $("version").textContent = `v${ext.runtime.getManifest().version} · local-only`;
   } catch {
     /* ignore */
   }
 
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [tab] = await ext.tabs.query({ active: true, currentWindow: true });
   const loc = tab && tab.url ? parseChannelUrl(tab.url) : null;
   if (!loc) {
     showState("info", "Open a conversation first", "Go to a Discord channel or DM (discord.com/channels/…) in this tab, then click the extension again.", {
       label: "Open Discord",
       primary: true,
       run: async () => {
-        await chrome.tabs.create({ url: "https://discord.com/channels/@me" });
+        await ext.tabs.create({ url: "https://discord.com/channels/@me" });
         window.close();
       },
     });
@@ -141,14 +142,14 @@ async function main() {
     label: "Reload Discord tab",
     primary: true,
     run: async () => {
-      await chrome.tabs.reload(tab.id);
+      await ext.tabs.reload(tab.id);
       window.close();
     },
   };
 
   let response = null;
   try {
-    response = await chrome.tabs.sendMessage(tab.id, { type: "dme:get-token" });
+    response = await ext.tabs.sendMessage(tab.id, { type: "dme:get-token" });
   } catch {
     showState("warn", "Not connected yet", "The extension was installed or updated after this tab was opened. Reload the tab and try again.", reload);
     return;
@@ -206,8 +207,14 @@ async function main() {
     const limit = Math.max(0, Math.floor(Number($("limit").value) || 0));
     const auto = $("auto").checked;
 
+    // When Live Screen 100% is selected in Firefox/Safari, requesting optional <all_urls>
+    // during this user-gesture submit ensures captureVisibleTab survives tab switching.
+    if (snapFormats.length > 0 && snapMode === "capture" && (ext.isFirefox || ext.isSafari)) {
+      await ext.permissions.request({ origins: ["<all_urls>"] });
+    }
+
     $("submit").disabled = true;
-    await chrome.storage.local.set({
+    await ext.storage.local.set({
       [SETTINGS_KEY]: { formats, snapFormats, snapMode, snapDir, limit, auto, range, saveMedia, mediaTypes, includeEmbeds },
     });
 
@@ -228,7 +235,7 @@ async function main() {
     if (afterMs) params.set("after", String(afterMs));
     if (beforeMs) params.set("before", String(beforeMs));
 
-    await chrome.tabs.create({ url: chrome.runtime.getURL(`export/export.html?${params}`) });
+    await ext.tabs.create({ url: ext.runtime.getURL(`export/export.html?${params}`) });
     window.close();
   });
 }

@@ -1,4 +1,5 @@
 import { DiscordClient } from "../src/lib/api.js";
+import { ext } from "../src/lib/ext.js";
 import {
   buildAttachmentsZip,
   buildOfflineArchiveZip,
@@ -13,7 +14,7 @@ import { channelUrl, toHTML } from "../src/lib/html.js";
 import { captureLiveDiscordSnapshots } from "../src/lib/live_capture.js";
 import { guildIconUrl, isSystemMessage } from "../src/lib/normalize.js";
 import { renderApiSnapshots } from "../src/lib/snapshot.js";
-import { formatDateTime, isSnowflake, pad2, sanitizeFilename, snowflakeToMs } from "../src/lib/util.js";
+import { formatDateTime, isSnowflake, pad2, sanitizeFilename, sleep, snowflakeToMs } from "../src/lib/util.js";
 import { formatBytes, formatDuration, setIcon } from "../src/ui/dom.js";
 
 const $ = (id) => document.getElementById(id);
@@ -113,7 +114,7 @@ function parseParams() {
 async function getToken(tabId) {
   let res = null;
   try {
-    res = await chrome.tabs.sendMessage(tabId, { type: "dme:get-token" });
+    res = await ext.tabs.sendMessage(tabId, { type: "dme:get-token" });
   } catch {
     /* tab closed or content script missing */
   }
@@ -529,6 +530,7 @@ async function runSnapshotTask(targets, { forceFresh = false } = {}) {
     if (requested.includes("docx")) {
       const docxBlob = await buildSnapshotsDocx(frames, ctx, { modeLabel, partial: partialSnap });
       saveBlob("snap-docx", docxBlob, `${state.baseName} - snapshots.docx`, "DOCX");
+      if (requested.includes("png")) await sleep(120);
     }
     if (requested.includes("png")) {
       const zipBlob = await buildSnapshotsZip(frames, ctx, { partial: partialSnap });
@@ -795,7 +797,7 @@ function bindControls() {
     const next = currentTheme() === "dark" ? "light" : "dark";
     applyTheme(next);
     try {
-      chrome.storage.local.set({ uiTheme: next });
+      ext.storage.local.set({ uiTheme: next });
     } catch {
       /* ignore */
     }
@@ -810,9 +812,16 @@ function bindControls() {
     radio.addEventListener("change", updateDownloadButtons);
   }
   $("snap-max-frames").addEventListener("input", updateDownloadButtons);
-  $("dl-snap-docx").addEventListener("click", () => runSnapshotTask(["docx"]));
-  $("dl-snap-zip").addEventListener("click", () => runSnapshotTask(["png"]));
-  $("snap-recapture").addEventListener("click", () => runSnapshotTask(["docx"], { forceFresh: true }));
+
+  const startManualSnap = async (targets, opts) => {
+    if (selectedSnapMode() === "capture" && (ext.isFirefox || ext.isSafari)) {
+      await ext.permissions.request({ origins: ["<all_urls>"] });
+    }
+    return runSnapshotTask(targets, opts);
+  };
+  $("dl-snap-docx").addEventListener("click", () => startManualSnap(["docx"]));
+  $("dl-snap-zip").addEventListener("click", () => startManualSnap(["png"]));
+  $("snap-recapture").addEventListener("click", () => startManualSnap(["docx"], { forceFresh: true }));
   $("snap-cancel").addEventListener("click", () => {
     if (state.snapController) {
       $("snap-cancel").disabled = true;
@@ -894,7 +903,7 @@ async function main() {
   bindControls();
   $("theme-label").textContent = currentTheme() === "light" ? "☀ Light" : "☾ Dark";
   try {
-    const { uiTheme } = await chrome.storage.local.get("uiTheme");
+    const { uiTheme } = await ext.storage.local.get("uiTheme");
     if (uiTheme === "light" || uiTheme === "dark") applyTheme(uiTheme);
   } catch {
     /* ignore */
@@ -1009,9 +1018,13 @@ async function finish() {
       }
     }
     if (!handledFormatsInBundle) {
-      for (const key of state.opts.formats) downloadFormat(key);
+      for (let i = 0; i < state.opts.formats.length; i++) {
+        if (i > 0) await sleep(120);
+        downloadFormat(state.opts.formats[i]);
+      }
     }
     if (state.opts.snapFormats.length > 0) {
+      if (state.opts.formats.length > 0 || handledFormatsInBundle) await sleep(120);
       setStatus(`Messages fetched (${what}). Generating chat snapshots…`, "done");
       await runSnapshotTask(state.opts.snapFormats);
     }
