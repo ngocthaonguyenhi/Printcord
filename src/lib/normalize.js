@@ -268,6 +268,7 @@ export function normalizeMessage(m) {
     edited_timestamp: m.edited_timestamp || null,
     pinned: !!m.pinned,
     author: normalizeUser(m.author),
+    ...(m.member && Array.isArray(m.member.roles) && m.member.roles.length ? { member_roles: m.member.roles } : {}),
     content: m.content || "",
     mentions: mentionMap(m.mentions),
     mention_roles: m.mention_roles || [],

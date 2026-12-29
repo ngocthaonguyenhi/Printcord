@@ -866,7 +866,7 @@ async function loadContext(client, opts) {
     try {
       const g = await client.getGuild(opts.guildId);
       guild = { id: g.id, name: g.name, icon_url: guildIconUrl(g) };
-      for (const r of g.roles || []) roles[r.id] = { name: r.name, color: r.color || 0 };
+      for (const r of g.roles || []) roles[r.id] = { name: r.name, color: r.color || 0, position: r.position || 0 };
     } catch {
       guild = { id: opts.guildId, name: opts.guildId, icon_url: null };
     }

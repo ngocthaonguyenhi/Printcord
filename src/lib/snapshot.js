@@ -1,14 +1,13 @@
 // Renders normalized Discord API messages into sequential Discord-Dark PNG chat snapshots.
 //
 // Features:
-// - Authentic Discord Dark (#313338) chat layout: date dividers, avatars, role/clan/APP badges,
-//   replies, system welcome messages ("Wave to say hi!"), markdown, custom & jumbo emojis,
-//   stickers, attachments, rich embeds, forwarded messages, polls, and reactions.
-// - Pre-fetches and converts all referenced images into local data:image/png URIs (with
-//   crisp initials-avatar and placeholder fallbacks) so rasterization is 100% self-contained
-//   and never taints the HTML5 canvas.
-// - Slices cleanly between message boundaries so no text or embed image is ever cut in half,
-//   and promotes continuation messages at the top of a new slice to show full author headers.
+// - Authentic Discord Dark (#313338) chat layout: date dividers, avatars, role colors,
+//   clan/APP badges, replies (with @author, clan pill, inline custom emojis & stripped markdown),
+//   system welcome messages ("Wave to say hi!"), markdown, custom & jumbo emojis,
+//   stickers, 2-column multi-image attachment grids, rich embeds, forwarded messages, polls, and reactions.
+// - Pre-fetches all referenced images into local data:image/png URIs WITH exact intrinsic
+//   pixel dimensions `{ dataUrl, width, height }` and awaits `img.decode()` before layout
+//   measurement so slices never under-measure (clipping bottom messages) or over-pack images.
 import { classifyAttachment } from "./attachments.js";
 import { escapeHtml, isJumboable, renderMarkdown, safeUrl, toPlainText } from "./markdown.js";
 import {
@@ -19,12 +18,12 @@ import {
   initials,
   isSystemMessage,
 } from "./normalize.js";
-import { abortError, colorToHex, emojiUrl, formatDateTime, pad2, sleep } from "./util.js";
+import { abortError, colorToHex, emojiUrl, lookup, pad2, sleep } from "./util.js";
 
 const GROUP_WINDOW_MS = 7 * 60 * 1000;
-const DEFAULT_WIDTH = 800;
-const DEFAULT_MAX_SLICE_HEIGHT = 560;
-const DEFAULT_SCALE = 2;
+const DEFAULT_WIDTH = 780;
+const DEFAULT_MAX_SLICE_HEIGHT = 540;
+const DEFAULT_SCALE = 1.5; // 1170px wide: razor-sharp on Google Docs 6.5" (624px) column while compact in MB
 const CHUNK_MESSAGES = 60;
 
 // Discord's 13 authentic system welcome templates, selected via timestamp % 13.
@@ -73,6 +72,66 @@ function formatSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
+/**
+ * Compute exact CSS pixel box `{ width, height }` fitting `(natW, natH)` inside `(maxW, maxH)`.
+ * Guarantees deterministic synchronous layout height before async image decode even starts.
+ */
+export function fitImageBox(natW, natH, maxW, maxH, fallbackW = 280, fallbackH = 180) {
+  const w = Number(natW) > 0 ? Number(natW) : fallbackW;
+  const h = Number(natH) > 0 ? Number(natH) : fallbackH;
+  const ratio = Math.min(1, maxW / w, maxH / h);
+  return {
+    width: Math.max(16, Math.round(w * ratio)),
+    height: Math.max(16, Math.round(h * ratio)),
+  };
+}
+
+/** Normalize asset entry from `resolveImg` (accepts string URL in unit tests or `{ src, width, height }`). */
+function unpackAsset(resolved) {
+  if (!resolved) return null;
+  if (typeof resolved === "string") return { src: resolved, width: 0, height: 0 };
+  if (typeof resolved === "object" && resolved.src) {
+    return { src: resolved.src, width: Number(resolved.width) || 0, height: Number(resolved.height) || 0 };
+  }
+  return null;
+}
+
+/** Clean markdown syntax (`[label](<url>)`, `**bold**`, `||spoiler||`, `<url>`) for single-line reply previews. */
+export function cleanReplyPreviewText(raw, rc) {
+  if (!raw) return "";
+  // Preserve custom emoji tokens temporarily so we can render inline 14x14 emoji icons or names
+  let s = String(raw)
+    .replace(/\[((?:\\[\s\S]|[^\\[\]])+)\]\(\s*<?https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*>?\s*\)/g, "$1")
+    .replace(/<(https?:\/\/[^\s>]+)>/g, "$1")
+    .replace(/\|\|([\s\S]+?)\|\|/g, "░░░")
+    .replace(/```(?:[a-z0-9_+\-.#]+\n)?([\s\S]*?)```/gi, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*\*([\s\S]+?)\*\*\*/g, "$1")
+    .replace(/\*\*([\s\S]+?)\*\*/g, "$1")
+    .replace(/__([\s\S]+?)__/g, "$1")
+    .replace(/~~([\s\S]+?)~~/g, "$1")
+    .replace(/^(?:#{1,3}|-#|>|>>>)\s+/gm, "");
+  s = toPlainText(s, rc);
+  return sanitizeXmlText(s).replace(/\s+/g, " ").trim();
+}
+
+function resolveAuthorRoleColor(m, roles) {
+  if (!m || !Array.isArray(m.member_roles) || !roles) return null;
+  let bestPos = -1;
+  let bestColor = null;
+  for (const roleId of m.member_roles) {
+    const r = lookup(roles, roleId);
+    if (r && Number.isInteger(r.color) && r.color > 0) {
+      const pos = Number(r.position) || 0;
+      if (pos >= bestPos) {
+        bestPos = pos;
+        bestColor = colorToHex(r.color);
+      }
+    }
+  }
+  return bestColor;
+}
+
 // ---------------------------------------------------------------------------
 // Pure slice planning (shared with unit tests)
 // ---------------------------------------------------------------------------
@@ -81,10 +140,6 @@ function formatSize(bytes) {
  * Group measured chat items (`divider` and `message`) into vertical slices without splitting
  * messages, without leaving an orphaned date divider at the bottom of a slice, and promoting
  * any slice-leading continuation message to a full `group-start` header.
- *
- * @param {Array<{kind: "divider"|"message", index: number, height: number, heightAsGroupStart?: number, isContinuation?: boolean}>} items
- * @param {number} [maxSliceHeight]
- * @returns {Array<Array<{kind: "divider"|"message", index: number, promoteToGroupStart: boolean}>>}
  */
 export function planMessageSlices(items, maxSliceHeight = DEFAULT_MAX_SLICE_HEIGHT) {
   const slices = [];
@@ -148,7 +203,7 @@ const SNAPSHOT_CSS = `
   background: #313338;
   color: #dbdee1;
   font: 15px/1.375 "gg sans", "Noto Sans", "Inter", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
-  padding: 10px 0 12px;
+  padding: 10px 0 14px;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
@@ -231,6 +286,12 @@ const SNAPSHOT_CSS = `
   font-weight: 700;
   line-height: 1;
 }
+.snap-clan.in-reply {
+  height: 15px;
+  padding: 0 4px;
+  font-size: 10px;
+  flex: none;
+}
 .snap-clan-icon {
   width: 12px;
   height: 12px;
@@ -293,7 +354,7 @@ const SNAPSHOT_CSS = `
 .snap-reply-author {
   font-weight: 600;
   color: #f2f3f5;
-  opacity: 0.9;
+  opacity: 0.92;
   flex: none;
 }
 .snap-reply-text {
@@ -302,6 +363,12 @@ const SNAPSHOT_CSS = `
   text-overflow: ellipsis;
   color: #b5bac1;
   min-width: 0;
+}
+.snap-reply-emoji {
+  width: 15px;
+  height: 15px;
+  vertical-align: text-bottom;
+  object-fit: contain;
 }
 
 /* Rich markdown content */
@@ -393,7 +460,7 @@ pre.codeblock {
   user-select: none;
 }
 
-/* Attachments, stickers, embeds */
+/* Attachments, 2-col image grids, stickers, embeds */
 .snap-attachments, .snap-embeds {
   display: flex;
   flex-direction: column;
@@ -401,16 +468,25 @@ pre.codeblock {
   gap: 6px;
   margin-top: 4px;
 }
+.snap-img-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 240px));
+  gap: 4px;
+  margin-top: 2px;
+}
 .snap-img {
   display: block;
-  max-width: 500px;
-  max-height: 340px;
-  width: auto;
-  height: auto;
+  max-width: 480px;
+  max-height: 320px;
   border-radius: 8px;
   margin-top: 2px;
   background: #2b2d31;
-  object-fit: contain;
+  object-fit: cover;
+}
+.snap-img-grid .snap-img {
+  margin-top: 0;
+  max-width: 240px;
+  max-height: 220px;
 }
 .snap-spoiler-img {
   position: relative;
@@ -505,7 +581,7 @@ pre.codeblock {
 }
 
 .snap-embed {
-  max-width: 516px;
+  max-width: 500px;
   background: #2b2d31;
   border-left: 4px solid #1e1f22;
   border-radius: 4px;
@@ -530,7 +606,7 @@ pre.codeblock {
 .embed-field { min-width: 0; font-size: 13.5px; line-height: 1.32; }
 .embed-field-name { font-weight: 700; color: #f2f3f5; margin-bottom: 2px; }
 .embed-thumbnail { display: block; width: 80px; height: 80px; border-radius: 4px; margin-top: 6px; object-fit: cover; flex: none; }
-.embed-image { display: block; max-width: 100%; max-height: 290px; border-radius: 4px; margin-top: 12px; object-fit: contain; }
+.embed-image { display: block; max-width: 100%; max-height: 280px; border-radius: 4px; margin-top: 12px; object-fit: contain; }
 .embed-footer { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: #949ba4; }
 .embed-footer-icon { width: 18px; height: 18px; border-radius: 50%; object-fit: cover; }
 
@@ -638,9 +714,17 @@ pre.codeblock {
 }
 `;
 
-function sanitizeRenderedMarkdown(html, resolveImg) {
-  // Replace checkbox spoilers with clean static dark spoiler boxes (no <input> void tags)
-  // and swap custom emoji CDN URLs for pre-fetched data: URIs.
+function sizedImgTag(cls, asset, maxW, maxH, alt = "", fallbackW = maxW, fallbackH = maxH) {
+  if (!asset || !asset.src) return "";
+  if (asset.width > 0 && asset.height > 0) {
+    const box = fitImageBox(asset.width, asset.height, maxW, maxH, fallbackW, fallbackH);
+    return `<img class="${cls}" src="${cleanEsc(asset.src)}" width="${box.width}" height="${box.height}" style="width:${box.width}px;height:${box.height}px" alt="${cleanEsc(alt)}" />`;
+  }
+  return `<img class="${cls}" src="${cleanEsc(asset.src)}" alt="${cleanEsc(alt)}" />`;
+}
+
+function sanitizeRenderedMarkdown(html, resolveImg, isJumbo = false) {
+  const emojiPx = isJumbo ? 48 : 22;
   return sanitizeXmlText(html)
     .replace(
       /<label class="spoiler"><input type="checkbox"><span class="spoiler-text">([\s\S]*?)<\/span><\/label>/g,
@@ -648,10 +732,10 @@ function sanitizeRenderedMarkdown(html, resolveImg) {
     )
     .replace(/<img class="emoji" src="([^"]+)"([^>]*)>/g, (_, rawSrc, rest) => {
       const unescaped = rawSrc.replace(/&amp;/g, "&");
-      const dataSrc = resolveImg(unescaped, "emoji");
-      if (!dataSrc) return "";
+      const asset = unpackAsset(resolveImg(unescaped, "emoji"));
+      if (!asset) return "";
       const cleanRest = rest.replace(/\s*loading="lazy"/g, "").replace(/\s*\/$/, "");
-      return `<img class="emoji" src="${cleanEsc(dataSrc)}"${cleanRest} />`;
+      return `<img class="emoji" src="${cleanEsc(asset.src)}" width="${emojiPx}" height="${emojiPx}"${cleanRest} />`;
     })
     .replace(/<br>/g, "<br />");
 }
@@ -684,8 +768,8 @@ function contentIsJustMediaLink(content, embeds) {
   return /^https?:\/\/\S+$/.test(c) && (embeds || []).some((e) => (e.type === "image" || e.type === "gifv") && e.url === c);
 }
 
-function renderSnapMarkdown(text, rc, resolveImg, options) {
-  return sanitizeRenderedMarkdown(renderMarkdown(sanitizeXmlText(text), rc, options), resolveImg);
+function renderSnapMarkdown(text, rc, resolveImg, options = {}) {
+  return sanitizeRenderedMarkdown(renderMarkdown(sanitizeXmlText(text), rc, options), resolveImg, Boolean(options.jumbo));
 }
 
 function renderSnapContent(content, embeds, editedTs, rc, resolveImg) {
@@ -693,27 +777,36 @@ function renderSnapContent(content, embeds, editedTs, rc, resolveImg) {
   if (!content || contentIsJustMediaLink(content, embeds)) {
     return editHtml ? `<div class="content">${editHtml}</div>` : "";
   }
-  const jumbo = isJumboable(content) ? " jumbo" : "";
-  return `<div class="content${jumbo}">${renderSnapMarkdown(content, rc, resolveImg)}${editHtml}</div>`;
+  const jumbo = isJumboable(content);
+  return `<div class="content${jumbo ? " jumbo" : ""}">${renderSnapMarkdown(content, rc, resolveImg, { jumbo })}${editHtml}</div>`;
 }
 
-function renderSnapAttachment(a, resolveImg) {
-  const kind = classifyAttachment(a);
+function renderImageAttachmentItem(a, resolveImg, maxW, maxH) {
   const url = a.proxy_url || a.url;
+  const label = a.filename || "attachment";
+  const asset = unpackAsset(resolveImg(url, "image", label));
+  if (!asset) {
+    const size = formatSize(a.size);
+    return (
+      `<div class="snap-file"><span class="snap-file-icon">🖼️</span>` +
+      `<div class="snap-file-meta"><div class="snap-file-name">${cleanEsc(label)}</div>` +
+      `<div class="snap-file-size">${cleanEsc(size || "Image unavailable")}</div></div></div>`
+    );
+  }
+  // Prefer pre-decoded dimensions; fall back to Discord API attachment width/height metadata
+  const withDims = {
+    src: asset.src,
+    width: asset.width || Number(a.width) || 0,
+    height: asset.height || Number(a.height) || 0,
+  };
+  const imgTag = sizedImgTag("snap-img", withDims, maxW, maxH, label);
+  return a.spoiler ? `<div class="snap-spoiler-img">${imgTag}<span class="snap-spoiler-pill">SPOILER</span></div>` : imgTag;
+}
+
+function renderFileAttachmentItem(a) {
+  const kind = classifyAttachment(a);
   const label = cleanEsc(a.filename || "attachment");
   const size = formatSize(a.size);
-
-  if (kind === "image") {
-    const dataSrc = resolveImg(url, "image", label);
-    if (!dataSrc) {
-      return `<div class="snap-file"><span class="snap-file-icon">🖼️</span><div class="snap-file-meta"><div class="snap-file-name">${label}</div><div class="snap-file-size">${cleanEsc(size || "Image unavailable")}</div></div></div>`;
-    }
-    const imgTag = `<img class="snap-img" src="${cleanEsc(dataSrc)}" alt="${label}" />`;
-    return a.spoiler
-      ? `<div class="snap-spoiler-img">${imgTag}<span class="snap-spoiler-pill">SPOILER</span></div>`
-      : imgTag;
-  }
-
   const icon = kind === "video" ? "🎬" : kind === "audio" ? "🎵" : "📄";
   return (
     `<div class="snap-file"><span class="snap-file-icon">${icon}</span>` +
@@ -724,16 +817,32 @@ function renderSnapAttachment(a, resolveImg) {
 
 function renderSnapAttachments(list, resolveImg) {
   if (!list || !list.length) return "";
-  return `<div class="snap-attachments">${list.map((a) => renderSnapAttachment(a, resolveImg)).join("")}</div>`;
+  const images = [];
+  const others = [];
+  for (const a of list) {
+    if (classifyAttachment(a) === "image") images.push(a);
+    else others.push(a);
+  }
+
+  const parts = [];
+  if (images.length === 1) {
+    parts.push(renderImageAttachmentItem(images[0], resolveImg, 480, 320));
+  } else if (images.length > 1) {
+    // Authentic Discord 2-column compact grid when multiple images are attached to one message
+    const cells = images.map((a) => renderImageAttachmentItem(a, resolveImg, 238, 210)).join("");
+    parts.push(`<div class="snap-img-grid">${cells}</div>`);
+  }
+  for (const f of others) parts.push(renderFileAttachmentItem(f));
+  return `<div class="snap-attachments">${parts.join("")}</div>`;
 }
 
 function renderSnapStickers(list, resolveImg) {
   if (!list || !list.length) return "";
   return list
     .map((s) => {
-      const dataSrc = s.url ? resolveImg(s.url, "sticker", s.name) : null;
-      return dataSrc
-        ? `<img class="snap-sticker" src="${cleanEsc(dataSrc)}" alt="${cleanEsc(s.name)}" />`
+      const asset = s.url ? unpackAsset(resolveImg(s.url, "sticker", s.name)) : null;
+      return asset
+        ? `<img class="snap-sticker" src="${cleanEsc(asset.src)}" width="160" height="160" alt="${cleanEsc(s.name)}" />`
         : `<div class="snap-sticker-missing">[Sticker: ${cleanEsc(s.name)}]</div>`;
     })
     .join("");
@@ -743,12 +852,18 @@ function renderSnapEmbed(e, rc, resolveImg) {
   const imageOnly = !e.title && !e.description && !e.author && !(e.fields && e.fields.length) && !e.footer;
 
   if (e.type === "gifv" && (e.thumbnail || e.image)) {
-    const poster = resolveImg(mediaUrl(e.thumbnail || e.image), "image", "GIF");
-    if (poster) return `<img class="snap-img" src="${cleanEsc(poster)}" alt="GIF" />`;
+    const m = e.thumbnail || e.image;
+    const asset = unpackAsset(resolveImg(mediaUrl(m), "image", "GIF"));
+    if (asset) {
+      return sizedImgTag("snap-img", { src: asset.src, width: asset.width || m.width || 0, height: asset.height || m.height || 0 }, 480, 320, "GIF");
+    }
   }
   if ((e.type === "image" || (e.type === "rich" && imageOnly)) && (e.image || e.thumbnail) && imageOnly) {
-    const dataSrc = resolveImg(mediaUrl(e.image) || mediaUrl(e.thumbnail), "image", "embed");
-    if (dataSrc) return `<img class="snap-img" src="${cleanEsc(dataSrc)}" alt="" />`;
+    const m = e.image || e.thumbnail;
+    const asset = unpackAsset(resolveImg(mediaUrl(m), "image", "embed"));
+    if (asset) {
+      return sizedImgTag("snap-img", { src: asset.src, width: asset.width || m.width || 0, height: asset.height || m.height || 0 }, 480, 320, "");
+    }
   }
 
   const color = colorToHex(e.color);
@@ -759,8 +874,8 @@ function renderSnapEmbed(e, rc, resolveImg) {
     main.push(`<div class="embed-provider">${cleanEsc(e.provider.name)}</div>`);
   }
   if (e.author && e.author.name) {
-    const iconSrc = e.author.icon_url ? resolveImg(e.author.icon_url, "icon") : null;
-    const icon = iconSrc ? `<img class="embed-author-icon" src="${cleanEsc(iconSrc)}" alt="" />` : "";
+    const iconAsset = e.author.icon_url ? unpackAsset(resolveImg(e.author.icon_url, "icon")) : null;
+    const icon = iconAsset ? `<img class="embed-author-icon" src="${cleanEsc(iconAsset.src)}" width="22" height="22" alt="" />` : "";
     main.push(`<div class="embed-author">${icon}<span>${cleanEsc(e.author.name)}</span></div>`);
   }
   if (e.title) {
@@ -785,24 +900,39 @@ function renderSnapEmbed(e, rc, resolveImg) {
   }
 
   const isVideo = e.type === "video" && (e.thumbnail || e.video);
-  const thumbSrc = !isVideo && e.thumbnail && !e.image ? resolveImg(mediaUrl(e.thumbnail), "image") : null;
-  const thumb = thumbSrc ? `<img class="embed-thumbnail" src="${cleanEsc(thumbSrc)}" alt="" />` : "";
+  const thumbAsset = !isVideo && e.thumbnail && !e.image ? unpackAsset(resolveImg(mediaUrl(e.thumbnail), "image")) : null;
+  const thumb = thumbAsset ? `<img class="embed-thumbnail" src="${cleanEsc(thumbAsset.src)}" width="80" height="80" alt="" />` : "";
 
   let media = "";
   if (e.image) {
-    const imgSrc = resolveImg(mediaUrl(e.image), "image");
-    if (imgSrc) media = `<img class="embed-image" src="${cleanEsc(imgSrc)}" alt="" />`;
+    const imgAsset = unpackAsset(resolveImg(mediaUrl(e.image), "image"));
+    if (imgAsset) {
+      media = sizedImgTag(
+        "embed-image",
+        { src: imgAsset.src, width: imgAsset.width || e.image.width || 0, height: imgAsset.height || e.image.height || 0 },
+        460,
+        280,
+        ""
+      );
+    }
   } else if (isVideo && e.thumbnail) {
-    const posterSrc = resolveImg(mediaUrl(e.thumbnail), "image");
-    if (posterSrc) {
-      media = `<div class="snap-video-poster"><img class="embed-image" src="${cleanEsc(posterSrc)}" alt="" /><span class="snap-play">▶</span></div>`;
+    const posterAsset = unpackAsset(resolveImg(mediaUrl(e.thumbnail), "image"));
+    if (posterAsset) {
+      const posterImg = sizedImgTag(
+        "embed-image",
+        { src: posterAsset.src, width: posterAsset.width || e.thumbnail.width || 0, height: posterAsset.height || e.thumbnail.height || 0 },
+        460,
+        280,
+        ""
+      );
+      media = `<div class="snap-video-poster">${posterImg}<span class="snap-play">▶</span></div>`;
     }
   }
 
   let footer = "";
   if (e.footer || e.timestamp) {
-    const fIconSrc = e.footer && e.footer.icon_url ? resolveImg(e.footer.icon_url, "icon") : null;
-    const fIcon = fIconSrc ? `<img class="embed-footer-icon" src="${cleanEsc(fIconSrc)}" alt="" />` : "";
+    const fIconAsset = e.footer && e.footer.icon_url ? unpackAsset(resolveImg(e.footer.icon_url, "icon")) : null;
+    const fIcon = fIconAsset ? `<img class="embed-footer-icon" src="${cleanEsc(fIconAsset.src)}" width="18" height="18" alt="" />` : "";
     const text = e.footer ? cleanEsc(e.footer.text) : "";
     const ts = e.timestamp ? cleanEsc(formatSnapshotTime(e.timestamp)) : "";
     footer = `<div class="embed-footer">${fIcon}<span>${text}${text && ts ? " • " : ""}${ts}</span></div>`;
@@ -821,12 +951,14 @@ function renderSnapEmbeds(list, rc, resolveImg) {
   return rendered.length ? `<div class="snap-embeds">${rendered.join("")}</div>` : "";
 }
 
-function renderSnapEmoji(e, resolveImg) {
+function renderSnapEmoji(e, resolveImg, sizePx = 18) {
   if (!e) return "";
   if (e.id) {
     const url = emojiUrl(e.id, e.animated, 48);
-    const dataSrc = resolveImg(url, "emoji");
-    return dataSrc ? `<img class="emoji" src="${cleanEsc(dataSrc)}" alt=":${cleanEsc(e.name)}:" />` : `:${cleanEsc(e.name)}:`;
+    const asset = unpackAsset(resolveImg(url, "emoji"));
+    return asset
+      ? `<img class="emoji" src="${cleanEsc(asset.src)}" width="${sizePx}" height="${sizePx}" alt=":${cleanEsc(e.name)}:" />`
+      : `:${cleanEsc(e.name)}:`;
   }
   return cleanEsc(e.name || "");
 }
@@ -835,7 +967,7 @@ function renderSnapReactions(list, resolveImg) {
   if (!list || !list.length) return "";
   const items = list.map((r) => {
     const icon = r.emoji_id
-      ? renderSnapEmoji({ id: r.emoji_id, name: (r.emoji || "").replace(/^:|:$/g, ""), animated: r.animated }, resolveImg)
+      ? renderSnapEmoji({ id: r.emoji_id, name: (r.emoji || "").replace(/^:|:$/g, ""), animated: r.animated }, resolveImg, 16)
       : cleanEsc(r.emoji);
     return `<span class="snap-reaction">${icon}<span class="snap-reaction-count">${cleanEsc(r.count)}</span></span>`;
   });
@@ -852,7 +984,7 @@ function renderSnapPoll(p, rc, resolveImg) {
       const win = p.finalized && max > 0 && a.count === max ? " winner" : "";
       return (
         `<div class="snap-poll-ans${win}"><div class="snap-poll-bar" style="width:${pct}%"></div>` +
-        `<span class="snap-poll-txt">${renderSnapEmoji(a.emoji, resolveImg)} ${cleanEsc(a.text)}</span>` +
+        `<span class="snap-poll-txt">${renderSnapEmoji(a.emoji, resolveImg, 18)} ${cleanEsc(a.text)}</span>` +
         `<span class="snap-poll-cnt">${a.count} · ${pct}%</span></div>`
       );
     })
@@ -893,15 +1025,66 @@ function renderSnapBody(m, rc, resolveImg) {
   ].join("");
 }
 
+function renderClanPill(user, resolveImg, inReply = false) {
+  if (!user || !user.clan_tag) return "";
+  const badgeAsset = user.clan_badge_url ? unpackAsset(resolveImg(user.clan_badge_url, "icon")) : null;
+  const sz = inReply ? 10 : 12;
+  const badgeImg = badgeAsset
+    ? `<img class="snap-clan-icon" src="${cleanEsc(badgeAsset.src)}" width="${sz}" height="${sz}" alt="" />`
+    : "";
+  return `<span class="snap-clan${inReply ? " in-reply" : ""}">${badgeImg}<span>${cleanEsc(user.clan_tag)}</span></span>`;
+}
+
+function renderReplyRichPreview(rawContent, rc, resolveImg) {
+  if (!rawContent) return "";
+  // Split custom emojis so they render as inline 15x15 icons while markdown links/formatting are stripped cleanly
+  const tokenRe = /<(a?):(\w{2,32}):(\d{15,25})>/g;
+  let lastIdx = 0;
+  let out = "";
+  let totalChars = 0;
+  let match;
+
+  while ((match = tokenRe.exec(rawContent))) {
+    const before = cleanReplyPreviewText(rawContent.slice(lastIdx, match.index), rc);
+    if (before) {
+      const room = Math.max(0, 140 - totalChars);
+      const clipped = before.length > room ? before.slice(0, room) + "…" : before;
+      out += (out && !out.endsWith(" ") ? " " : "") + cleanEsc(clipped);
+      totalChars += clipped.length;
+    }
+    if (totalChars >= 140) break;
+
+    const url = emojiUrl(match[3], match[1] === "a", 48);
+    const asset = unpackAsset(resolveImg(url, "emoji"));
+    if (asset) {
+      out += `${out && !out.endsWith(" ") ? " " : ""}<img class="snap-reply-emoji" src="${cleanEsc(asset.src)}" width="15" height="15" alt=":${cleanEsc(match[2])}:" /> `;
+    } else {
+      out += ` :${cleanEsc(match[2])}: `;
+    }
+    totalChars += 2;
+    lastIdx = match.index + match[0].length;
+  }
+
+  if (totalChars < 140 && lastIdx < rawContent.length) {
+    const tail = cleanReplyPreviewText(rawContent.slice(lastIdx), rc);
+    if (tail) {
+      const room = Math.max(0, 140 - totalChars);
+      const clipped = tail.length > room ? tail.slice(0, room) + "…" : tail;
+      out += (out && !out.endsWith(" ") ? " " : "") + cleanEsc(clipped);
+    }
+  }
+  return out.trim();
+}
+
 function renderSnapReplyBar(m, rc, byId, resolveImg) {
   if (m.interaction) {
     const u = m.interaction.user;
-    const avSrc = u ? resolveImg(avatarUrl(u), "avatar", displayName(u)) : null;
-    const av = avSrc ? `<img class="snap-reply-avatar" src="${cleanEsc(avSrc)}" alt="" />` : "";
+    const avAsset = u ? unpackAsset(resolveImg(avatarUrl(u), "avatar", displayName(u))) : null;
+    const av = avAsset ? `<img class="snap-reply-avatar" src="${cleanEsc(avAsset.src)}" width="16" height="16" alt="" />` : "";
     const cmd = m.interaction.name
       ? ` used <span class="mention">/${cleanEsc(m.interaction.name)}</span>`
       : " used a command";
-    return `<div class="snap-reply">${av}<span class="snap-reply-author">${cleanEsc(u ? displayName(u) : "Someone")}</span><span class="snap-reply-text">${cmd}</span></div>`;
+    return `<div class="snap-reply">${av}<span class="snap-reply-author">@${cleanEsc(u ? displayName(u) : "Someone")}</span><span class="snap-reply-text">${cmd}</span></div>`;
   }
   if (!m.reply_to) return "";
 
@@ -919,12 +1102,16 @@ function renderSnapReplyBar(m, rc, byId, resolveImg) {
     return `<div class="snap-reply"><span class="snap-reply-text muted"><em>Original message was deleted</em></span></div>`;
   }
 
-  let preview = sanitizeXmlText(toPlainText(ref.content, rc)).replace(/\s+/g, " ").trim();
-  if (preview.length > 140) preview = preview.slice(0, 140) + "…";
-  const previewHtml = preview ? cleanEsc(preview) : ref.has_attachments ? "<em>Click to see attachment</em>" : "";
-  const avSrc = resolveImg(avatarUrl(ref.author), "avatar", displayName(ref.author));
-  const av = avSrc ? `<img class="snap-reply-avatar" src="${cleanEsc(avSrc)}" alt="" />` : "";
-  return `<div class="snap-reply">${av}<span class="snap-reply-author">${cleanEsc(displayName(ref.author))}</span><span class="snap-reply-text">${previewHtml}</span></div>`;
+  const richPreview = renderReplyRichPreview(ref.content, rc, resolveImg);
+  const previewHtml = richPreview || (ref.has_attachments ? "<em>Click to see attachment</em>" : "");
+  const avAsset = unpackAsset(resolveImg(avatarUrl(ref.author), "avatar", displayName(ref.author)));
+  const av = avAsset ? `<img class="snap-reply-avatar" src="${cleanEsc(avAsset.src)}" width="16" height="16" alt="" />` : "";
+  const refClan = renderClanPill(ref.author, resolveImg, true);
+  return (
+    `<div class="snap-reply">${av}` +
+    `<span class="snap-reply-author">@${cleanEsc(displayName(ref.author))}</span>${refClan}` +
+    `<span class="snap-reply-text">${previewHtml}</span></div>`
+  );
 }
 
 const SNAP_SYS_FORMAT = {
@@ -987,22 +1174,18 @@ export function buildDiscordDarkMessageHtml(m, { grouped = false, firstInSlice =
   }
 
   const name = m.author ? displayName(m.author) : "Unknown";
-  const avSrc = resolver(avatarUrl(m.author), "avatar", name);
-  const avHtml = avSrc ? `<img class="snap-avatar" src="${cleanEsc(avSrc)}" alt="" />` : "";
+  const avAsset = unpackAsset(resolver(avatarUrl(m.author), "avatar", name));
+  const avHtml = avAsset ? `<img class="snap-avatar" src="${cleanEsc(avAsset.src)}" width="40" height="40" alt="" />` : "";
   const botHtml = m.author && m.author.bot ? `<span class="snap-bot">APP</span>` : "";
-
-  let clanHtml = "";
-  if (m.author && m.author.clan_tag) {
-    const badgeSrc = m.author.clan_badge_url ? resolver(m.author.clan_badge_url, "icon") : null;
-    const badgeImg = badgeSrc ? `<img class="snap-clan-icon" src="${cleanEsc(badgeSrc)}" alt="" />` : "";
-    clanHtml = `<span class="snap-clan">${badgeImg}<span>${cleanEsc(m.author.clan_tag)}</span></span>`;
-  }
+  const clanHtml = renderClanPill(m.author, resolver, false);
+  const roleColor = rc && rc.roles ? resolveAuthorRoleColor(m, rc.roles) : null;
+  const authorStyle = roleColor ? ` style="color:${roleColor}"` : "";
 
   return (
     `<div class="snap-msg group-start${firstCls}">` +
     renderSnapReplyBar(m, rc, lookupMap, resolver) +
     `<div class="snap-main">${avHtml}` +
-    `<div class="snap-meta"><span class="snap-author">${cleanEsc(name)}</span>${clanHtml}${botHtml}` +
+    `<div class="snap-meta"><span class="snap-author"${authorStyle}>${cleanEsc(name)}</span>${clanHtml}${botHtml}` +
     `<span class="snap-time">${cleanEsc(time)}</span></div>` +
     `${renderSnapBody(m, rc, resolver)}</div></div>`
   );
@@ -1018,7 +1201,7 @@ export function buildDiscordDarkDividerHtml(iso) {
 
 const AVATAR_COLORS = ["#5865f2", "#23a55a", "#f0b232", "#f23f43", "#eb459e", "#00a8fc"];
 
-function generateAvatarFallbackDataUrl(name) {
+function generateAvatarFallbackAsset(name) {
   const label = initials(name || "?");
   let hash = 0;
   for (const ch of String(name || "")) hash = (hash * 31 + ch.charCodeAt(0)) | 0;
@@ -1037,17 +1220,24 @@ function generateAvatarFallbackDataUrl(name) {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(label, 40, 42);
-  return c.toDataURL("image/png");
+  return { src: c.toDataURL("image/png"), width: 80, height: 80 };
 }
 
 function collectMessageImageTasks(messages) {
-  const tasks = new Map(); // url -> maxPixelSize
-  const add = (url, maxDim) => {
+  const tasks = new Map(); // primaryUrl -> { maxDim, fallbacks: string[] }
+  const add = (url, maxDim, fallbackUrl = null) => {
     if (!url || typeof url !== "string") return;
     const safe = safeUrl(url);
     if (safe === "#") return;
-    const prev = tasks.get(safe) || 0;
-    if (maxDim > prev) tasks.set(safe, maxDim);
+    const existing = tasks.get(safe) || { maxDim: 0, fallbacks: [] };
+    if (maxDim > existing.maxDim) existing.maxDim = maxDim;
+    if (fallbackUrl) {
+      const safeFb = safeUrl(fallbackUrl);
+      if (safeFb !== "#" && safeFb !== safe && !existing.fallbacks.includes(safeFb)) {
+        existing.fallbacks.push(safeFb);
+      }
+    }
+    tasks.set(safe, existing);
   };
 
   const scanEmojiText = (text) => {
@@ -1055,7 +1245,7 @@ function collectMessageImageTasks(messages) {
     const re = /<(a?):\w{2,32}:(\d{15,25})>/g;
     let match;
     while ((match = re.exec(text))) {
-      add(emojiUrl(match[2], match[1] === "a", 48), 96);
+      add(emojiUrl(match[2], match[1] === "a", 48), 72);
     }
   };
 
@@ -1063,8 +1253,8 @@ function collectMessageImageTasks(messages) {
     for (const e of embeds || []) {
       if (e.author && e.author.icon_url) add(e.author.icon_url, 64);
       if (e.footer && e.footer.icon_url) add(e.footer.icon_url, 64);
-      if (e.image) add(mediaUrl(e.image), 1000);
-      if (e.thumbnail) add(mediaUrl(e.thumbnail), e.type === "video" || e.type === "gifv" ? 1000 : 240);
+      if (e.image) add(mediaUrl(e.image), 760, e.image.url);
+      if (e.thumbnail) add(mediaUrl(e.thumbnail), e.type === "video" || e.type === "gifv" ? 760 : 200, e.thumbnail.url);
       scanEmojiText(e.title);
       scanEmojiText(e.description);
       for (const f of e.fields || []) {
@@ -1079,25 +1269,31 @@ function collectMessageImageTasks(messages) {
       add(avatarUrl(m.author), 80);
       if (m.author.clan_badge_url) add(m.author.clan_badge_url, 48);
     }
-    if (m.referenced && m.referenced.author) add(avatarUrl(m.referenced.author), 48);
+    if (m.referenced) {
+      if (m.referenced.author) {
+        add(avatarUrl(m.referenced.author), 48);
+        if (m.referenced.author.clan_badge_url) add(m.referenced.author.clan_badge_url, 32);
+      }
+      scanEmojiText(m.referenced.content);
+    }
     if (m.interaction && m.interaction.user) add(avatarUrl(m.interaction.user), 48);
 
     scanEmojiText(m.content);
     for (const a of m.attachments || []) {
-      if (classifyAttachment(a) === "image") add(a.proxy_url || a.url, 1000);
+      if (classifyAttachment(a) === "image") add(a.proxy_url || a.url, 760, a.url);
     }
     for (const s of m.stickers || []) {
-      if (s.url) add(s.url, 320);
+      if (s.url) add(s.url, 260, s.url.split("?")[0]);
     }
     scanEmbeds(m.embeds);
 
     if (m.forwarded) {
       scanEmojiText(m.forwarded.content);
       for (const a of m.forwarded.attachments || []) {
-        if (classifyAttachment(a) === "image") add(a.proxy_url || a.url, 1000);
+        if (classifyAttachment(a) === "image") add(a.proxy_url || a.url, 760, a.url);
       }
       for (const s of m.forwarded.stickers || []) {
-        if (s.url) add(s.url, 320);
+        if (s.url) add(s.url, 260, s.url.split("?")[0]);
       }
       scanEmbeds(m.forwarded.embeds);
     }
@@ -1114,6 +1310,16 @@ function collectMessageImageTasks(messages) {
   }
 
   return tasks;
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.decoding = "sync";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Failed to decode image."));
+    img.src = src;
+  });
 }
 
 async function decodeBlobForCanvas(blob) {
@@ -1145,11 +1351,13 @@ async function decodeBlobForCanvas(blob) {
   }
 }
 
-async function blobToScaledDataUrl(blob, maxDim) {
+async function blobToScaledAsset(blob, maxDim) {
   const decoded = await decodeBlobForCanvas(blob);
   try {
-    let w = decoded.width;
-    let h = decoded.height;
+    const origW = decoded.width;
+    const origH = decoded.height;
+    let w = origW;
+    let h = origH;
     if (w > maxDim || h > maxDim) {
       const ratio = Math.min(maxDim / w, maxDim / h);
       w = Math.max(1, Math.round(w * ratio));
@@ -1160,14 +1368,38 @@ async function blobToScaledDataUrl(blob, maxDim) {
     canvas.height = h;
     const ctx = canvas.getContext("2d");
     ctx.drawImage(decoded.source, 0, 0, w, h);
-    return canvas.toDataURL("image/png");
+    return { src: canvas.toDataURL("image/png"), width: origW, height: origH };
   } finally {
     decoded.close();
   }
 }
 
-async function prefetchDataUrls(tasks, { blobCache, dataUrlCache, signal, waitWhilePaused, onAssetProgress }) {
-  const entries = [...tasks.entries()].filter(([url]) => !dataUrlCache.has(url));
+async function fetchCandidateBlob(candidates, { blobCache, signal }) {
+  for (const url of candidates) {
+    if (blobCache && blobCache.has(url)) return blobCache.get(url);
+    try {
+      let res = await fetch(url, { credentials: "omit", signal });
+      if (res.status === 429) {
+        const retry = parseFloat(res.headers.get("retry-after") || "1");
+        await sleep((Number.isFinite(retry) ? retry : 1) * 1000 + 150, signal);
+        res = await fetch(url, { credentials: "omit", signal });
+      }
+      if (res.ok) {
+        const blob = await res.blob();
+        if (blob && blob.size > 0) {
+          if (blobCache && blob.size <= 20 * 1024 * 1024) blobCache.set(url, blob);
+          return blob;
+        }
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+    }
+  }
+  return null;
+}
+
+async function prefetchAssets(tasks, { blobCache, assetCache, signal, waitWhilePaused, onAssetProgress }) {
+  const entries = [...tasks.entries()].filter(([url]) => !assetCache.has(url));
   if (!entries.length) return;
 
   let cursor = 0;
@@ -1182,31 +1414,19 @@ async function prefetchDataUrls(tasks, { blobCache, dataUrlCache, signal, waitWh
       if (signal && signal.aborted) throw abortError();
       const idx = cursor++;
       if (idx >= entries.length) return;
-      const [url, maxDim] = entries[idx];
+      const [url, spec] = entries[idx];
 
       try {
-        let blob = blobCache ? blobCache.get(url) : null;
-        if (!blob) {
-          const res = await fetch(url, { credentials: "omit", signal });
-          if (res.status === 429) {
-            const retry = parseFloat(res.headers.get("retry-after") || "1");
-            await sleep((Number.isFinite(retry) ? retry : 1) * 1000 + 150, signal);
-            const retryRes = await fetch(url, { credentials: "omit", signal });
-            if (retryRes.ok) blob = await retryRes.blob();
-          } else if (res.ok) {
-            blob = await res.blob();
-          }
-          if (blob && blobCache && blob.size <= 20 * 1024 * 1024) blobCache.set(url, blob);
-        }
+        const blob = await fetchCandidateBlob([url, ...spec.fallbacks], { blobCache, signal });
         if (blob) {
-          const dataUrl = await blobToScaledDataUrl(blob, maxDim);
-          dataUrlCache.set(url, dataUrl);
+          const asset = await blobToScaledAsset(blob, spec.maxDim);
+          assetCache.set(url, asset);
         } else {
-          dataUrlCache.set(url, null);
+          assetCache.set(url, null);
         }
       } catch (err) {
         if (err && err.name === "AbortError") throw err;
-        dataUrlCache.set(url, null);
+        assetCache.set(url, null);
       } finally {
         done++;
         if (onAssetProgress) onAssetProgress(done, entries.length);
@@ -1218,19 +1438,28 @@ async function prefetchDataUrls(tasks, { blobCache, dataUrlCache, signal, waitWh
   await Promise.all(workers);
 }
 
+async function waitForImagesDecoded(container) {
+  const imgs = [...container.querySelectorAll("img")];
+  if (imgs.length) {
+    await Promise.all(
+      imgs.map((img) =>
+        typeof img.decode === "function"
+          ? img.decode().catch(() => {})
+          : img.complete
+            ? Promise.resolve()
+            : new Promise((r) => {
+                img.onload = r;
+                img.onerror = r;
+              })
+      )
+    );
+  }
+  await new Promise((r) => requestAnimationFrame(r));
+}
+
 // ---------------------------------------------------------------------------
 // Rasterization: SVG <foreignObject> primary + Canvas 2D coordinate fallback
 // ---------------------------------------------------------------------------
-
-function loadImage(src) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.decoding = "sync";
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Failed to decode SVG slice image."));
-    img.src = src;
-  });
-}
 
 function canvasToPngBlob(canvas) {
   return new Promise((resolve, reject) => {
@@ -1488,21 +1717,6 @@ async function rasterizeSliceCanvasFallback(sliceEl, width, height, scale) {
 // Public API: Render chronological messages into PNG snapshot frames
 // ---------------------------------------------------------------------------
 
-/**
- * Render chronological normalized messages into sequential Discord-Dark PNG snapshot slices.
- *
- * @param {object[]} messages Chronological messages (oldest first)
- * @param {object} ctx Export context (guild, channel, roles, channels, exportedAt)
- * @param {{
- *   width?: number,
- *   maxSliceHeight?: number,
- *   scale?: number,
- *   blobCache?: Map<string, Blob>,
- *   signal?: AbortSignal,
- *   waitWhilePaused?: () => Promise<void>|null,
- *   onProgress?: (p: {phase: string, done: number, total: number, frames: number, bytes: number}) => void
- * }} [options]
- */
 export async function renderApiSnapshots(
   messages,
   ctx,
@@ -1520,26 +1734,25 @@ export async function renderApiSnapshots(
 
   const rc = buildRenderContext(messages, ctx);
   const byId = new Map(messages.map((m) => [m.id, m]));
-  const dataUrlCache = new Map();
+  const assetCache = new Map();
   const avatarFallbackCache = new Map();
 
   const resolveImg = (rawUrl, kind, label = "") => {
     const url = safeUrl(rawUrl);
-    if (url !== "#" && dataUrlCache.has(url)) {
-      const hit = dataUrlCache.get(url);
+    if (url !== "#" && assetCache.has(url)) {
+      const hit = assetCache.get(url);
       if (hit) return hit;
     }
     if (kind === "avatar") {
       const key = label || "?";
       if (!avatarFallbackCache.has(key)) {
-        avatarFallbackCache.set(key, generateAvatarFallbackDataUrl(key));
+        avatarFallbackCache.set(key, generateAvatarFallbackAsset(key));
       }
       return avatarFallbackCache.get(key);
     }
     return null;
   };
 
-  // Build flat stream of logical items (dividers + messages) first so grouping is globally exact
   const stream = [];
   let prevMsg = null;
   let prevDay = null;
@@ -1566,7 +1779,6 @@ export async function renderApiSnapshots(
     prevMsg = isSystemMessage(m) ? null : m;
   }
 
-  // Offscreen measurement host
   const host = document.createElement("div");
   host.style.cssText = `position:fixed;left:-99999px;top:0;width:${width}px;visibility:hidden;pointer-events:none;z-index:-1;`;
   const styleTag = document.createElement("style");
@@ -1582,7 +1794,6 @@ export async function renderApiSnapshots(
   let processedMessages = 0;
 
   try {
-    // Process stream in chunks to keep DOM tiny while preserving clean slice packing across chunk boundaries
     let carryItems = [];
 
     for (let start = 0; start < stream.length; start += CHUNK_MESSAGES) {
@@ -1599,12 +1810,11 @@ export async function renderApiSnapshots(
       carryItems = [];
       const isLastChunk = start + CHUNK_MESSAGES >= stream.length;
 
-      // Pre-fetch all images needed for messages in this chunk
       const chunkMsgs = chunk.filter((x) => x.kind === "message").map((x) => x.message);
       const imgTasks = collectMessageImageTasks(chunkMsgs);
-      await prefetchDataUrls(imgTasks, {
+      await prefetchAssets(imgTasks, {
         blobCache,
-        dataUrlCache,
+        assetCache,
         signal,
         waitWhilePaused,
         onAssetProgress: () => {
@@ -1620,7 +1830,6 @@ export async function renderApiSnapshots(
         },
       });
 
-      // Measure each item's exact height in the Discord Dark layout
       measureBox.innerHTML = "";
       const measured = [];
       const domNormal = [];
@@ -1665,7 +1874,9 @@ export async function renderApiSnapshots(
         }
       }
 
-      // Read layout heights in a single synchronous batch (no layout thrashing)
+      // Wait for every <img> in measureBox to finish decoding before reading heights!
+      await waitForImagesDecoded(measureBox);
+
       for (let i = 0; i < chunk.length; i++) {
         const entry = chunk[i];
         const el = domNormal[i];
@@ -1687,7 +1898,6 @@ export async function renderApiSnapshots(
       }
 
       const plannedSlices = planMessageSlices(measured, maxSliceHeight);
-      // Keep the trailing partial slice for the next chunk so slices stay evenly filled
       const slicesToRender = !isLastChunk && plannedSlices.length > 1 ? plannedSlices.slice(0, -1) : plannedSlices;
       if (!isLastChunk && plannedSlices.length > 1) {
         const lastSlice = plannedSlices[plannedSlices.length - 1];
@@ -1728,15 +1938,16 @@ export async function renderApiSnapshots(
 
         if (!sliceMsgs.length) continue;
 
+        // Wait for decoded images inside this final slice DOM before reading exact slice height!
+        await waitForImagesDecoded(measureBox);
         const sliceRect = measureBox.getBoundingClientRect();
-        const sliceHeight = Math.max(48, Math.ceil(sliceRect.height));
+        const sliceHeight = Math.max(48, Math.ceil(sliceRect.height) + 4);
 
         let rendered;
         if (svgForeignObjectSupported) {
           try {
             rendered = await rasterizeSliceSvg(measureBox, width, sliceHeight, scale);
           } catch {
-            // Safari WebKit taints <canvas> on SVG <foreignObject>; remember & use fast Canvas 2D renderer
             svgForeignObjectSupported = false;
             rendered = await rasterizeSliceCanvasFallback(measureBox, width, sliceHeight, scale);
           }
@@ -1765,7 +1976,6 @@ export async function renderApiSnapshots(
           });
         }
 
-        // Yield to UI event loop so progress bar and Stop button stay snappy
         await sleep(0);
       }
 

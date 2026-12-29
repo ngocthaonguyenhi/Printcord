@@ -11,8 +11,8 @@ cd "$ROOT"
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "Note: Native Apple Mach-O compilation & codesign require macOS."
-  echo "Generating organized dist/latest/{chromium,firefox,safari} via package.py..."
-  python3 scripts/package.py
+  echo "Generating organized dist/latest/{chromium,firefox,safari} via scripts/package.sh..."
+  bash scripts/package.sh
   exit 0
 fi
 
@@ -29,7 +29,7 @@ if [ "${1:-}" = "--xcode" ] && xcrun --find safari-web-extension-converter >/dev
   echo "Xcode project generated at dist/safari-xcode/"
 fi
 
-python3 scripts/package.py
+bash scripts/package.sh
 echo ""
 echo "Ready! Open 'dist/latest/safari/Message Exporter for Discord.app' once, then enable it in:"
 echo "  Safari -> Settings -> Extensions -> Message Exporter for Discord"

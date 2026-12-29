@@ -13,9 +13,15 @@ const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingm
 // - EMUs (English Metric Units, 914400 EMUs = 1 inch) for DrawingML images.
 const PAGE_WIDTH_TWIPS = 12240; // 8.5 in
 const PAGE_HEIGHT_TWIPS = 15840; // 11.0 in
-const MARGIN_TWIPS = 1440; // 1.0 in (Google Docs default margin)
+const MARGIN_LR_TWIPS = 1440; // 1.0 in left/right (Google Docs default 6.5" column width)
+const MARGIN_TB_TWIPS = 864; // 0.6 in top/bottom (9.8" printable vertical space)
 const CONTENT_WIDTH_EMU = Math.round(6.5 * 914400); // 5,943,600 EMUs (6.5 in)
-const MAX_IMAGE_HEIGHT_EMU = Math.round(8.6 * 914400); // 7,863,840 EMUs (never overflow a page)
+const MAX_IMAGE_HEIGHT_EMU = Math.round(9.5 * 914400); // 8,686,800 EMUs (9.5 in)
+
+// Google Docs refuses to convert .docx files larger than 50 MB into native Google Docs format.
+// Keep .docx comfortably below 38 MB by transcoding only the heaviest photo frames to 0.90 JPEG when needed.
+const GOOGLE_DOCS_SAFE_BYTES = 38 * 1024 * 1024;
+const JPEG_TRANSCODE_MIN_BYTES = 220 * 1024;
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -78,9 +84,9 @@ export function computeDocxImageExtent(width, height) {
   return { cx, cy };
 }
 
-function snapshotFilename(index, total) {
+function snapshotFilename(index, total, ext = "png") {
   const digits = Math.max(4, String(total || 1).length);
-  return `snapshot_${String(index + 1).padStart(digits, "0")}.png`;
+  return `snapshot_${String(index + 1).padStart(digits, "0")}.${ext}`;
 }
 
 function buildContentTypesXml() {
@@ -90,6 +96,7 @@ function buildContentTypesXml() {
     `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
     `<Default Extension="xml" ContentType="application/xml"/>` +
     `<Default Extension="png" ContentType="image/png"/>` +
+    `<Default Extension="jpg" ContentType="image/jpeg"/>` +
     `<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>` +
     `<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>` +
     `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>` +
@@ -247,7 +254,7 @@ function buildDocumentXml({ title, subtitle, drawingParagraphs }) {
     drawingParagraphs.join("") +
     `<w:sectPr>` +
     `<w:pgSz w:w="${PAGE_WIDTH_TWIPS}" w:h="${PAGE_HEIGHT_TWIPS}"/>` +
-    `<w:pgMar w:top="${MARGIN_TWIPS}" w:right="${MARGIN_TWIPS}" w:bottom="${MARGIN_TWIPS}" w:left="${MARGIN_TWIPS}" w:header="720" w:footer="720" w:gutter="0"/>` +
+    `<w:pgMar w:top="${MARGIN_TB_TWIPS}" w:right="${MARGIN_LR_TWIPS}" w:bottom="${MARGIN_TB_TWIPS}" w:left="${MARGIN_LR_TWIPS}" w:header="540" w:footer="540" w:gutter="0"/>` +
     `</w:sectPr>` +
     `</w:body>` +
     `</w:document>`
@@ -326,6 +333,55 @@ export function buildSnapshotsDocxSync(frames, ctx = {}, options = {}) {
   return zip.toUint8Array();
 }
 
+async function transcodeBlobToJpeg(pngBlob, quality = 0.9) {
+  if (typeof document === "undefined" || typeof createImageBitmap !== "function") return null;
+  const bmp = await createImageBitmap(pngBlob);
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = bmp.width;
+    canvas.height = bmp.height;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#313338";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bmp, 0, 0);
+    return await new Promise((resolve) => {
+      canvas.toBlob((b) => resolve(b || null), "image/jpeg", quality);
+    });
+  } catch {
+    return null;
+  } finally {
+    bmp.close();
+  }
+}
+
+async function optimizeFramesForGoogleDocsLimit(frames) {
+  const payloads = frames.map((f) => ({
+    payload: f.blob || f.bytes,
+    ext: "png",
+    size: f.blob ? f.blob.size : f.bytes ? f.bytes.byteLength : 0,
+  }));
+  let totalBytes = payloads.reduce((sum, p) => sum + p.size, 0);
+  if (totalBytes <= GOOGLE_DOCS_SAFE_BYTES || typeof document === "undefined") return payloads;
+
+  // Sort candidate photo-heavy frames largest-first so text-only frames stay lossless PNG
+  const heavyIndices = payloads
+    .map((p, idx) => ({ idx, size: p.size }))
+    .filter((x) => x.size >= JPEG_TRANSCODE_MIN_BYTES)
+    .sort((a, b) => b.size - a.size);
+
+  for (const { idx } of heavyIndices) {
+    if (totalBytes <= GOOGLE_DOCS_SAFE_BYTES) break;
+    const current = payloads[idx].payload;
+    const blob = current instanceof Uint8Array ? new Blob([current], { type: "image/png" }) : current;
+    const jpg = await transcodeBlobToJpeg(blob, 0.9);
+    if (jpg && jpg.size < payloads[idx].size * 0.8) {
+      totalBytes -= payloads[idx].size - jpg.size;
+      payloads[idx] = { payload: jpg, ext: "jpg", size: jpg.size };
+    }
+  }
+  return payloads;
+}
+
 /**
  * Package an array of PNG snapshot frames into a Google Docs / Word `.docx` document.
  *
@@ -342,18 +398,19 @@ export async function buildSnapshotsDocx(frames, ctx = {}, options = {}) {
   const zip = new ZipWriter();
   const mtime = ctx.exportedAt && !Number.isNaN(Date.parse(ctx.exportedAt)) ? new Date(ctx.exportedAt) : new Date();
   const { title, docTitle, subtitle } = describeMeta(frames, ctx, options);
+  const optimized = await optimizeFramesForGoogleDocsLimit(frames);
 
   const mediaEntries = [];
   const drawingParagraphs = [];
 
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i];
-    const payload = f.blob || f.bytes;
+    const { payload, ext } = optimized[i];
     if (!payload) throw new Error(`Snapshot frame ${i + 1} has no PNG payload.`);
 
     const dims = await resolveFrameDimensions(f);
     const { cx, cy } = computeDocxImageExtent(dims.width, dims.height);
-    const filename = snapshotFilename(i, frames.length);
+    const filename = snapshotFilename(i, frames.length, ext);
     const rId = `rIdImg${i + 1}`;
     const label =
       f.label ||

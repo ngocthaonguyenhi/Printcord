@@ -17,6 +17,8 @@ import { buildRenderContext } from "../src/lib/normalize.js";
 import {
   buildDiscordDarkDividerHtml,
   buildDiscordDarkMessageHtml,
+  cleanReplyPreviewText,
+  fitImageBox,
   planMessageSlices,
   sanitizeXmlText,
 } from "../src/lib/snapshot.js";
@@ -399,7 +401,68 @@ export function runTests() {
   const extNormal = computeDocxImageExtent(1600, 800);
   check("docx: 6.5in EMU extent 2:1 aspect", `${extNormal.cx}:${extNormal.cy}`, { equals: "5943600:2971800" });
   const extTall = computeDocxImageExtent(800, 4000);
-  check("docx: tall slice capped to page height", String(extTall.cy <= 7863840 && extTall.cx < 5943600), { equals: "true" });
+  check("docx: tall slice capped to 9.5in page height", String(extTall.cy <= 8686800 && extTall.cx < 5943600), { equals: "true" });
+
+  // Explicit image box sizing & 2-column grid + reply markdown stripping regression checks
+  const boxFit = fitImageBox(1200, 1600, 480, 320);
+  check("snapshot: fitImageBox deterministic pixel dimensions", `${boxFit.width}x${boxFit.height}`, { equals: "240x320" });
+  check(
+    "snapshot: cleanReplyPreviewText strips masked links & formatting",
+    cleanReplyPreviewText("[Tiktok](<https://vt.tiktok.com/ZStMLTdpC>) • **bold** ||secret||", ctx),
+    { equals: "Tiktok • bold ░░░" }
+  );
+
+  const multiImgReplyMsg = normalizeMessage({
+    id: "4000000000000000099",
+    type: 19,
+    timestamp: "2026-12-29T07:56:00Z",
+    author: {
+      id: "111111111111111111",
+      username: "both",
+      global_name: "Both",
+      avatar: "abc",
+      primary_guild: { tag: "VIE", identity_guild_id: "999999999999999999", badge: "vh" },
+    },
+    member: { roles: ["333333333333333333"] },
+    content: "nice",
+    message_reference: { message_id: "4000000000000000098" },
+    referenced_message: {
+      id: "4000000000000000098",
+      author: {
+        id: "222222222222222222",
+        username: "fixtweet",
+        global_name: "FixTweet",
+        primary_guild: { tag: "FX", identity_guild_id: "999999999999999999", badge: "fx" },
+      },
+      content: "[Tiktok](<https://vt.tiktok.com/ZStMLTdpC>) <:LilithStare:123456789012345678>",
+      mentions: [],
+    },
+    attachments: [
+      { id: "1", filename: "a.png", url: "https://cdn.discordapp.com/attachments/1/1/a.png", width: 1000, height: 800, content_type: "image/png" },
+      { id: "2", filename: "b.png", url: "https://cdn.discordapp.com/attachments/1/2/b.png", width: 800, height: 800, content_type: "image/png" },
+    ],
+  });
+  const sizedAssetResolver = () => ({ src: "data:image/png;base64,iVBORw0KGgo=", width: 1000, height: 800 });
+  const multiHtml = buildDiscordDarkMessageHtml(multiImgReplyMsg, {
+    rc: buildRenderContext([multiImgReplyMsg], exportCtx),
+    resolveImg: sizedAssetResolver,
+  });
+  check(
+    "snapshot dark UI: explicit img dimensions, 2-col grid, role color, clean reply + emoji + @author",
+    multiHtml,
+    {
+      has: [
+        'class="snap-img-grid"',
+        'width="238" height="190" style="width:238px;height:190px"',
+        'style="color:#3498db"',
+        "@FixTweet",
+        "snap-clan in-reply",
+        "snap-reply-emoji",
+        "Tiktok",
+      ],
+      not: ["vt.tiktok.com", "[Tiktok]"],
+    }
+  );
 
   // Clan tag normalization + Discord Dark snapshot XHTML rendering
   const clanMsg = normalizeMessage({

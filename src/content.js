@@ -2,8 +2,8 @@
 //
 // 1. Receives the session token from src/inject.js and keeps it in memory only,
 //    handing it out exclusively to this extension's own pages (popup/export).
-// 2. Coordinates message-aligned scrolling and crop measurement on the live
-//    Discord tab when the user runs 100% Live Screen Snapshot capture.
+// 2. Coordinates strictly monotonic, message-aligned scrolling, blurhash/lazy-image
+//    readiness waiting, and composer-safe crop measurement on the live Discord tab.
 (() => {
   "use strict";
 
@@ -48,7 +48,7 @@
   }, 40);
 
   // -------------------------------------------------------------------------
-  // Live Screen Capture driver (scrolls & measures message-aligned crop rects)
+  // Live Screen Capture driver
   // -------------------------------------------------------------------------
 
   let session = null;
@@ -56,17 +56,27 @@
   const delay = (ms) => new Promise((r) => setTimeout(r, ms));
   const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-  function snowflakeToMs(id) {
+  function snowflakeToMs(idBig) {
     try {
-      return Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
+      return Number((idBig >> 22n) + DISCORD_EPOCH);
     } catch {
       return null;
     }
   }
 
-  function extractMessageId(el) {
+  function msToSnowflakeBig(ms) {
+    const val = BigInt(Math.floor(ms)) - DISCORD_EPOCH;
+    return val < 0n ? 0n : val << 22n;
+  }
+
+  function extractMessageIdBig(el) {
     const m = String(el.id || "").match(/(\d{15,25})$/);
-    return m ? m[1] : null;
+    if (!m) return null;
+    try {
+      return BigInt(m[1]);
+    } catch {
+      return null;
+    }
   }
 
   function findChatScroller() {
@@ -92,6 +102,42 @@
     return null;
   }
 
+  /**
+   * Compute the unobstructed visible vertical band `[safeTop, safeBottom]` of `scroller`,
+   * excluding Discord's bottom message composer (`<form>`) and top channel header bar so
+   * bottom messages are never overlapped or sliced in half.
+   */
+  function computeSafeViewport(scroller) {
+    const sRect = scroller.getBoundingClientRect();
+    let safeTop = Math.max(0, Math.ceil(sRect.top + 2));
+    let safeBottom = Math.min(window.innerHeight, Math.floor(sRect.top + scroller.clientHeight - 2));
+    const cropX = Math.max(0, Math.round(sRect.left));
+    const cropWidth = Math.max(100, Math.min(Math.round(scroller.clientWidth), window.innerWidth - cropX));
+    const midY = (safeTop + safeBottom) / 2;
+
+    // Exclude any top header bar overlapping scroller top
+    for (const sel of ['main section[class*="title"]', 'main [class*="upperContainer"]', 'main [class*="chatHeaderBar"]']) {
+      for (const el of document.querySelectorAll(sel)) {
+        const r = el.getBoundingClientRect();
+        if (r.height > 0 && r.bottom > safeTop && r.bottom < midY) {
+          safeTop = Math.max(safeTop, Math.ceil(r.bottom + 4));
+        }
+      }
+    }
+
+    // Exclude Discord's bottom message input box (<form> / channelTextArea) overlapping scroller bottom
+    for (const sel of ["main form", 'main [class*="channelTextArea"]', 'main [class*="bars__"]']) {
+      for (const el of document.querySelectorAll(sel)) {
+        const r = el.getBoundingClientRect();
+        if (r.height > 0 && r.top > midY && r.top < safeBottom + 12) {
+          safeBottom = Math.min(safeBottom, Math.floor(r.top - 6));
+        }
+      }
+    }
+
+    return { safeTop, safeBottom, viewHeight: safeBottom - safeTop, cropX, cropWidth };
+  }
+
   function installCaptureOverlay() {
     removeCaptureOverlay();
 
@@ -101,6 +147,8 @@
       [class*="jumpToPresentBar"],
       [class*="newMessagesBar"],
       [class*="messagesErrorBar"],
+      [class*="typing_"],
+      [class*="typingDots"],
       #---new-messages-bar {
         visibility: hidden !important;
         pointer-events: none !important;
@@ -185,21 +233,93 @@
     if (hud) hud.remove();
   }
 
-  async function waitForVisibleImages(scroller, viewTop, viewBottom, timeoutMs = 1100) {
+  function isElementVisiblyShown(el) {
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0.05;
+  }
+
+  /**
+   * Wait until ALL visible attachments, embeds, stickers, and avatars inside `[viewTop, viewBottom]`
+   * have mounted their real `<img>` tag, finished network loading, removed Discord's blurhash
+   * placeholder overlay, and completed GPU image decode.
+   */
+  async function waitForVisibleMediaReady(scroller, viewTop, viewBottom, timeoutMs = 4200) {
     const deadline = Date.now() + timeoutMs;
+
     while (Date.now() < deadline) {
-      const imgs = scroller.querySelectorAll("img");
-      let pending = false;
-      for (const img of imgs) {
+      // Force eager loading on all nearby images so Discord/browser lazy loaders fire immediately
+      for (const img of scroller.querySelectorAll("img")) {
         const r = img.getBoundingClientRect();
-        if (r.bottom < viewTop - 20 || r.top > viewBottom + 20 || r.width === 0) continue;
-        if (!img.complete) {
+        if (r.bottom >= viewTop - 240 && r.top <= viewBottom + 240) {
+          if (img.loading === "lazy") img.loading = "eager";
+        }
+      }
+
+      let pending = false;
+
+      // 1. Check all visible <img> elements for network completion & non-zero dimensions
+      for (const img of scroller.querySelectorAll("img")) {
+        const r = img.getBoundingClientRect();
+        if (r.bottom < viewTop + 2 || r.top > viewBottom - 2 || r.width < 4 || r.height < 4) continue;
+        if (!img.complete || img.naturalWidth === 0) {
           pending = true;
           break;
         }
       }
+
+      // 2. Check Discord's LazyImage wrappers that show a blurhash placeholder BEFORE mounting <img>
+      if (!pending) {
+        const wrappers = scroller.querySelectorAll('[class*="imageWrapper"], [class*="lazyImg"]');
+        for (const wrap of wrappers) {
+          const r = wrap.getBoundingClientRect();
+          if (r.bottom < viewTop + 4 || r.top > viewBottom - 4 || r.width < 20 || r.height < 20) continue;
+          // Skip hidden spoiler wrappers that intentionally hide media until clicked, video players, or broken-image icons
+          if (
+            wrap.querySelector("video") ||
+            wrap.querySelector('[class*="imageError"]') ||
+            wrap.closest('[class*="spoilerWarning"]')
+          ) {
+            continue;
+          }
+          const img = wrap.querySelector("img");
+          if (!img || !img.complete || img.naturalWidth === 0) {
+            pending = true;
+            break;
+          }
+        }
+      }
+
+      // 3. Check active Discord placeholder / loading overlays inside the visible band
+      if (!pending) {
+        const overlays = scroller.querySelectorAll(
+          '[class*="imagePlaceholder"], [class*="loadingOverlay"], [role="progressbar"], [class*="spinner"]'
+        );
+        for (const ov of overlays) {
+          const r = ov.getBoundingClientRect();
+          if (r.bottom < viewTop + 4 || r.top > viewBottom - 4 || r.width < 6 || r.height < 6) continue;
+          if (isElementVisiblyShown(ov)) {
+            pending = true;
+            break;
+          }
+        }
+      }
+
       if (!pending) break;
-      await delay(70);
+      await delay(90);
+    }
+
+    // Explicitly decode all visible images so pixels are ready for captureVisibleTab
+    const visibleImgs = [];
+    for (const img of scroller.querySelectorAll("img")) {
+      const r = img.getBoundingClientRect();
+      if (r.bottom >= viewTop && r.top <= viewBottom && img.complete && img.naturalWidth > 0) {
+        visibleImgs.push(img);
+      }
+    }
+    if (visibleImgs.length) {
+      await Promise.all(
+        visibleImgs.map((img) => (typeof img.decode === "function" ? img.decode().catch(() => {}) : Promise.resolve()))
+      );
     }
     await nextFrame();
   }
@@ -208,14 +328,15 @@
     const els = [...list.querySelectorAll('[id^="chat-messages-"]')];
     const items = [];
     for (const el of els) {
+      const idBig = extractMessageIdBig(el);
+      if (idBig === null) continue;
       const rect = el.getBoundingClientRect();
       if (rect.height <= 0 || rect.width <= 0) continue;
-      const msgId = extractMessageId(el);
-      const tsMs = msgId ? snowflakeToMs(msgId) : null;
+      const tsMs = snowflakeToMs(idBig);
       items.push({
         el,
         domId: el.id,
-        msgId,
+        idBig,
         tsMs,
         iso: tsMs ? new Date(tsMs).toISOString() : null,
         rect,
@@ -228,23 +349,45 @@
     const prev = msgEl.previousElementSibling;
     if (prev && prev.getAttribute("role") === "separator" && prev.id !== "---new-messages-bar") {
       const dr = prev.getBoundingClientRect();
-      if (dr.height > 0 && dr.top >= minTop - 2 && dr.bottom <= maxBottom + 4) {
+      if (dr.height > 0 && dr.top >= minTop - 2 && dr.bottom <= maxBottom + 6) {
         return dr.top;
       }
     }
     return null;
   }
 
-  async function waitForMoreHistory(list, direction, knownEdgeDomId, timeoutMs = 1700) {
+  async function waitForMoreHistory(list, direction, prevEdgeBig, timeoutMs = 1900) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       await delay(140);
       const items = queryMessages(list);
       if (!items.length) continue;
-      const edge = direction === "up" ? items[0].domId : items[items.length - 1].domId;
-      if (edge !== knownEdgeDomId) return true;
+      if (direction === "up" && items[0].idBig < prevEdgeBig) return true;
+      if (direction === "down" && items[items.length - 1].idBig > prevEdgeBig) return true;
     }
     return false;
+  }
+
+  /**
+   * Initialize strict monotonic cursor bounds from the user's current visible viewport
+   * so virtualized offscreen DOM nodes above/below the viewport never hijack scroll direction.
+   */
+  function ensureCursorInitialized(items, safeTop, safeBottom) {
+    if (session.cursorReady) return;
+    session.cursorReady = true;
+
+    const visible = items.filter((it) => it.rect.bottom > safeTop + 12 && it.rect.top < safeBottom - 12);
+    const pool = visible.length ? visible : items;
+
+    if (session.direction === "down") {
+      const startBig =
+        session.afterBig !== null ? session.afterBig : pool[0].idBig;
+      session.cursorBig = startBig - 1n;
+    } else {
+      const startBig =
+        session.beforeBig !== null ? session.beforeBig : pool[pool.length - 1].idBig;
+      session.cursorBig = startBig + 1n;
+    }
   }
 
   async function measureAndFrame() {
@@ -262,67 +405,88 @@
       return { status: "done", reason: "max_frames" };
     }
 
-    // Up to 5 alignment/history-load adjustments before returning a capture frame
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       if (session.stopClicked) return { status: "done", reason: "stopped" };
 
-      const sRect = scroller.getBoundingClientRect();
-      const viewTop = Math.max(0, Math.round(sRect.top));
-      const viewBottom = Math.min(window.innerHeight, Math.round(sRect.top + scroller.clientHeight));
-      const viewHeight = viewBottom - viewTop;
-      const cropX = Math.max(0, Math.round(sRect.left));
-      const cropWidth = Math.max(100, Math.min(Math.round(scroller.clientWidth), window.innerWidth - cropX));
-
-      if (viewHeight < 80) {
-        return { status: "error", error: "Discord window is too short to capture chat messages." };
+      const vp = computeSafeViewport(scroller);
+      if (vp.viewHeight < 80) {
+        return { status: "error", error: "Discord chat area is too short to capture messages." };
       }
 
-      await waitForVisibleImages(scroller, viewTop, viewBottom);
-      const items = queryMessages(list);
+      let items = queryMessages(list);
       if (!items.length) return { status: "done", reason: "empty" };
+      ensureCursorInitialized(items, vp.safeTop, vp.safeBottom);
 
       if (session.direction === "down") {
-        // Skip anything earlier than afterMs
-        for (const it of items) {
-          if (session.afterMs && it.tsMs && it.tsMs < session.afterMs) {
-            session.capturedIds.add(it.domId);
-          }
-        }
+        // Strictly monotonic forward filter: idBig > session.cursorBig
+        let firstIdx = items.findIndex((it) => it.idBig > session.cursorBig);
 
-        const firstIdx = items.findIndex((it) => !session.capturedIds.has(it.domId));
         if (firstIdx === -1) {
-          const edgeId = items[items.length - 1].domId;
-          if (scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 4) {
-            scroller.scrollTop += Math.round(viewHeight * 0.85);
+          const maxDomBig = items[items.length - 1].idBig;
+          if (scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 3) {
+            scroller.scrollTop += Math.round(vp.viewHeight * 0.82);
             await delay(180);
             continue;
           }
-          const loaded = await waitForMoreHistory(list, "down", edgeId);
+          const loaded = await waitForMoreHistory(list, "down", maxDomBig);
           if (loaded) continue;
           return { status: "done", reason: "end_of_channel" };
         }
 
-        const first = items[firstIdx];
-        if (session.beforeMs && first.tsMs && first.tsMs > session.beforeMs) {
+        let first = items[firstIdx];
+        if (session.beforeBig !== null && first.idBig > session.beforeBig) {
           return { status: "done", reason: "before_cutoff" };
         }
 
-        // Continuing a single message taller than the viewport
-        if (session.tallDomId === first.domId) {
-          const topY = Math.max(viewTop, Math.floor(first.rect.top));
-          const botY = Math.min(viewBottom, Math.ceil(first.rect.bottom + 4));
-          const finishesTall = first.rect.bottom <= viewBottom + 2;
+        // Scroll `first` (and any preceding date divider) cleanly near `safeTop` BEFORE waiting for media
+        if (session.tallIdBig !== first.idBig) {
+          const prevDiv = first.el.previousElementSibling;
+          const desiredEl =
+            prevDiv && prevDiv.getAttribute("role") === "separator" && prevDiv.id !== "---new-messages-bar"
+              ? prevDiv
+              : first.el;
+          const desiredRect = desiredEl.getBoundingClientRect();
+          const canScrollDown = scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2;
+          const canScrollUp = scroller.scrollTop > 2;
+
+          if (
+            (desiredRect.top < vp.safeTop - 2 && canScrollUp) ||
+            (desiredRect.top > vp.safeTop + 28 && canScrollDown)
+          ) {
+            const prevScroll = scroller.scrollTop;
+            scroller.scrollTop += Math.round(desiredRect.top - (vp.safeTop + 6));
+            if (Math.abs(scroller.scrollTop - prevScroll) > 1) {
+              await delay(140);
+              continue;
+            }
+          }
+        }
+
+        // Wait for all visible lazy images & blurhash placeholders to finish loading & decoding,
+        // then re-measure DOM rects so any image layout shift is accounted for!
+        await waitForVisibleMediaReady(scroller, vp.safeTop, vp.safeBottom);
+        const vp2 = computeSafeViewport(scroller);
+        items = queryMessages(list);
+        firstIdx = items.findIndex((it) => it.idBig > session.cursorBig);
+        if (firstIdx === -1) continue;
+        first = items[firstIdx];
+
+        // Continuing a single message taller than the entire viewport
+        if (session.tallIdBig === first.idBig) {
+          const topY = Math.max(vp2.safeTop, Math.floor(first.rect.top));
+          const botY = Math.min(vp2.safeBottom, Math.ceil(first.rect.bottom + 4));
+          const finishesTall = first.rect.bottom <= vp2.safeBottom + 2;
           session.pendingStep = finishesTall
-            ? { finishIds: [first.domId], clearTall: true, count: 1 }
-            : { finishIds: [], scrollDelta: Math.max(60, botY - topY - 12), count: 0 };
+            ? { newCursorBig: first.idBig, clearTall: true, count: 1, scrollDelta: Math.max(0, Math.round(first.rect.bottom - vp2.safeTop - 4)) }
+            : { newCursorBig: null, clearTall: false, count: 0, scrollDelta: Math.max(60, botY - topY - 14) };
           setHudVisible(false);
           await nextFrame();
           return {
             status: "capture",
             crop: {
-              x: cropX,
+              x: vp2.cropX,
               y: topY,
-              width: cropWidth,
+              width: vp2.cropWidth,
               height: Math.max(24, botY - topY),
               viewportWidth: window.innerWidth,
               viewportHeight: window.innerHeight,
@@ -333,43 +497,32 @@
           };
         }
 
-        // Check if we should align `first` (and any preceding date divider) near the top of the viewport
-        const prevDiv = first.el.previousElementSibling;
-        const desiredEl =
-          prevDiv && prevDiv.getAttribute("role") === "separator" && prevDiv.id !== "---new-messages-bar"
-            ? prevDiv
-            : first.el;
-        const desiredRect = desiredEl.getBoundingClientRect();
-        const canScrollDown = scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2;
-        const canScrollUp = scroller.scrollTop > 2;
-
-        if (
-          (desiredRect.top < viewTop - 2 && canScrollUp) ||
-          (session.capturedFrames > 0 && desiredRect.top > viewTop + 36 && canScrollDown)
-        ) {
-          const prevScroll = scroller.scrollTop;
-          scroller.scrollTop += Math.round(desiredRect.top - viewTop - 8);
-          if (Math.abs(scroller.scrollTop - prevScroll) > 1) {
+        // Single message taller than the entire safe viewport
+        if (first.rect.bottom > vp2.safeBottom + 2) {
+          const canScrollDown = scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2;
+          if (first.rect.top > vp2.safeTop + 36 && canScrollDown) {
+            scroller.scrollTop += Math.round(first.rect.top - (vp2.safeTop + 6));
             await delay(140);
             continue;
           }
-        }
-
-        // Single message taller than the entire viewport
-        if (first.rect.bottom > viewBottom + 2 && first.rect.top <= viewTop + 48) {
-          session.tallDomId = first.domId;
-          const divTop = precedingDividerTop(first.el, viewTop, first.rect.top);
-          const topY = Math.max(viewTop, Math.floor((divTop !== null ? divTop : first.rect.top) - 4));
-          session.pendingStep = { finishIds: [], scrollDelta: Math.max(60, viewBottom - topY - 12), count: 0 };
+          session.tallIdBig = first.idBig;
+          const divTop = precedingDividerTop(first.el, vp2.safeTop, first.rect.top);
+          const topY = Math.max(vp2.safeTop, Math.floor((divTop !== null ? divTop : first.rect.top) - 4));
+          session.pendingStep = {
+            newCursorBig: null,
+            clearTall: false,
+            count: 0,
+            scrollDelta: Math.max(60, vp2.safeBottom - topY - 14),
+          };
           setHudVisible(false);
           await nextFrame();
           return {
             status: "capture",
             crop: {
-              x: cropX,
+              x: vp2.cropX,
               y: topY,
-              width: cropWidth,
-              height: Math.max(24, viewBottom - topY),
+              width: vp2.cropWidth,
+              height: Math.max(24, vp2.safeBottom - topY),
               viewportWidth: window.innerWidth,
               viewportHeight: window.innerHeight,
             },
@@ -379,43 +532,36 @@
           };
         }
 
-        // If `first` starts midway down and extends past bottom, scroll it to the top first
-        if (first.rect.bottom > viewBottom + 2 && canScrollDown) {
-          scroller.scrollTop += Math.round(desiredRect.top - viewTop - 8);
-          await delay(140);
-          continue;
-        }
-
-        // Pack all consecutive complete messages that fit inside viewBottom
+        // Pack consecutive complete messages strictly increasing in snowflake ID inside vp2.safeBottom
         const frameMsgs = [first];
         for (let i = firstIdx + 1; i < items.length; i++) {
           const cand = items[i];
-          if (session.capturedIds.has(cand.domId)) continue;
-          if (cand.rect.bottom > viewBottom - 2) break;
-          if (session.beforeMs && cand.tsMs && cand.tsMs > session.beforeMs) break;
+          if (cand.idBig <= frameMsgs[frameMsgs.length - 1].idBig) continue;
+          if (cand.rect.bottom > vp2.safeBottom - 2) break;
+          if (session.beforeBig !== null && cand.idBig > session.beforeBig) break;
           if (session.limit > 0 && session.capturedMessages + frameMsgs.length >= session.limit) break;
           frameMsgs.push(cand);
         }
 
         const last = frameMsgs[frameMsgs.length - 1];
-        const divTop = precedingDividerTop(first.el, viewTop, first.rect.top);
-        const cropTop = Math.max(viewTop, Math.floor((divTop !== null ? divTop : first.rect.top) - 4));
-        const cropBottom = Math.min(viewBottom, Math.ceil(last.rect.bottom + 6));
+        const divTop = precedingDividerTop(first.el, vp2.safeTop, first.rect.top);
+        const cropTop = Math.max(vp2.safeTop, Math.floor((divTop !== null ? divTop : first.rect.top) - 4));
+        const cropBottom = Math.min(vp2.safeBottom, Math.ceil(last.rect.bottom + 4));
 
         session.pendingStep = {
-          finishIds: frameMsgs.map((m) => m.domId),
+          newCursorBig: last.idBig,
           clearTall: true,
           count: frameMsgs.length,
-          scrollDelta: Math.max(0, Math.round(last.rect.bottom - viewTop - 4)),
+          scrollDelta: Math.max(0, Math.round(last.rect.bottom - vp2.safeTop - 4)),
         };
         setHudVisible(false);
         await nextFrame();
         return {
           status: "capture",
           crop: {
-            x: cropX,
+            x: vp2.cropX,
             y: cropTop,
-            width: cropWidth,
+            width: vp2.cropWidth,
             height: Math.max(24, cropBottom - cropTop),
             viewportWidth: window.innerWidth,
             viewportHeight: window.innerHeight,
@@ -425,67 +571,91 @@
           lastTimestamp: last.iso,
         };
       } else {
-        // Direction "up": capture newest -> older, later reversed into chronological order
-        for (const it of items) {
-          if (session.beforeMs && it.tsMs && it.tsMs > session.beforeMs) {
-            session.capturedIds.add(it.domId);
-          }
-        }
-
+        // Direction "up": strictly monotonic backward filter (`idBig < session.cursorBig`),
+        // reversed at completion so output frames 1..N are 100% oldest -> newest.
         let lastIdx = -1;
         for (let i = items.length - 1; i >= 0; i--) {
-          if (!session.capturedIds.has(items[i].domId)) {
+          if (items[i].idBig < session.cursorBig) {
             lastIdx = i;
             break;
           }
         }
 
         if (lastIdx === -1) {
-          const edgeId = items[0].domId;
+          const minDomBig = items[0].idBig;
           if (scroller.scrollTop > 2) {
-            scroller.scrollTop = Math.max(0, scroller.scrollTop - Math.round(viewHeight * 0.85));
+            scroller.scrollTop = Math.max(0, scroller.scrollTop - Math.round(vp.viewHeight * 0.82));
             await delay(180);
             continue;
           }
-          const loaded = await waitForMoreHistory(list, "up", edgeId);
+          const loaded = await waitForMoreHistory(list, "up", minDomBig);
           if (loaded) continue;
           return { status: "done", reason: "start_of_channel" };
         }
 
-        const last = items[lastIdx];
-        if (session.afterMs && last.tsMs && last.tsMs < session.afterMs) {
+        let last = items[lastIdx];
+        if (session.afterBig !== null && last.idBig < session.afterBig) {
           return { status: "done", reason: "after_cutoff" };
         }
 
+        if (session.tallIdBig !== last.idBig) {
+          const canScrollUp = scroller.scrollTop > 2;
+          const canScrollDown = scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2;
+          if (
+            (last.rect.bottom > vp.safeBottom + 2 && canScrollDown) ||
+            (last.rect.bottom < vp.safeBottom - 28 && canScrollUp)
+          ) {
+            const prevScroll = scroller.scrollTop;
+            scroller.scrollTop += Math.round(last.rect.bottom - (vp.safeBottom - 6));
+            if (Math.abs(scroller.scrollTop - prevScroll) > 1) {
+              await delay(140);
+              continue;
+            }
+          }
+        }
+
+        await waitForVisibleMediaReady(scroller, vp.safeTop, vp.safeBottom);
+        const vp2 = computeSafeViewport(scroller);
+        items = queryMessages(list);
+        lastIdx = -1;
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (items[i].idBig < session.cursorBig) {
+            lastIdx = i;
+            break;
+          }
+        }
+        if (lastIdx === -1) continue;
+        last = items[lastIdx];
+
         const canScrollUp = scroller.scrollTop > 2;
-        const canScrollDown = scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2;
 
         // Continuing a single message taller than the viewport (upwards)
-        if (session.tallDomId === last.domId) {
-          const finishesTall = last.rect.top >= viewTop - 2 || !canScrollUp;
-          const divTop = finishesTall ? precedingDividerTop(last.el, viewTop, last.rect.top) : null;
-          const topY = Math.max(viewTop, Math.floor((divTop !== null ? divTop : last.rect.top) - 4));
-          const botY = viewBottom;
+        if (session.tallIdBig === last.idBig) {
+          const finishesTall = last.rect.top >= vp2.safeTop - 2 || !canScrollUp;
+          const divTop = finishesTall ? precedingDividerTop(last.el, vp2.safeTop, last.rect.top) : null;
+          const topY = Math.max(vp2.safeTop, Math.floor((divTop !== null ? divTop : last.rect.top) - 4));
+          const botY = vp2.safeBottom;
           session.pendingStep = finishesTall
             ? {
-                finishIds: [last.domId],
+                newCursorBig: last.idBig,
                 clearTall: true,
                 count: 1,
-                scrollDelta: -Math.max(0, Math.round(viewBottom - topY - 8)),
+                scrollDelta: -Math.max(0, Math.round(vp2.safeBottom - topY - 6)),
               }
             : {
-                finishIds: [],
-                scrollDelta: -Math.max(60, botY - topY - 12),
+                newCursorBig: null,
+                clearTall: false,
                 count: 0,
+                scrollDelta: -Math.max(60, botY - topY - 14),
               };
           setHudVisible(false);
           await nextFrame();
           return {
             status: "capture",
             crop: {
-              x: cropX,
+              x: vp2.cropX,
               y: topY,
-              width: cropWidth,
+              width: vp2.cropWidth,
               height: Math.max(24, botY - topY),
               viewportWidth: window.innerWidth,
               viewportHeight: window.innerHeight,
@@ -496,38 +666,30 @@
           };
         }
 
-        // Align `last.rect.bottom` cleanly near viewBottom
-        if (
-          (last.rect.bottom > viewBottom + 2 && canScrollDown) ||
-          (session.capturedFrames > 0 && last.rect.bottom < viewBottom - 36 && canScrollUp)
-        ) {
-          const prevScroll = scroller.scrollTop;
-          scroller.scrollTop += Math.round(last.rect.bottom - (viewBottom - 8));
-          if (Math.abs(scroller.scrollTop - prevScroll) > 1) {
+        if (last.rect.top < vp2.safeTop - 2) {
+          if (last.rect.bottom < vp2.safeBottom - 36 && canScrollUp) {
+            scroller.scrollTop += Math.round(last.rect.bottom - (vp2.safeBottom - 6));
             await delay(140);
             continue;
           }
-        }
-
-        // Single tall message taller than viewport while walking upwards
-        if (last.rect.top < viewTop - 2 && last.rect.bottom >= viewBottom - 48) {
           if (canScrollUp) {
-            session.tallDomId = last.domId;
-            const topY = viewTop;
-            const botY = Math.min(viewBottom, Math.ceil(last.rect.bottom + 4));
+            session.tallIdBig = last.idBig;
+            const topY = vp2.safeTop;
+            const botY = Math.min(vp2.safeBottom, Math.ceil(last.rect.bottom + 4));
             session.pendingStep = {
-              finishIds: [],
-              scrollDelta: -Math.max(60, botY - topY - 12),
+              newCursorBig: null,
+              clearTall: false,
               count: 0,
+              scrollDelta: -Math.max(60, botY - topY - 14),
             };
             setHudVisible(false);
             await nextFrame();
             return {
               status: "capture",
               crop: {
-                x: cropX,
+                x: vp2.cropX,
                 y: topY,
-                width: cropWidth,
+                width: vp2.cropWidth,
                 height: Math.max(24, botY - topY),
                 viewportWidth: window.innerWidth,
                 viewportHeight: window.innerHeight,
@@ -539,41 +701,35 @@
           }
         }
 
-        if (last.rect.top < viewTop - 2 && canScrollUp) {
-          scroller.scrollTop += Math.round(last.rect.bottom - (viewBottom - 8));
-          await delay(140);
-          continue;
-        }
-
         const frameMsgs = [last];
         for (let i = lastIdx - 1; i >= 0; i--) {
           const cand = items[i];
-          if (session.capturedIds.has(cand.domId)) continue;
-          if (cand.rect.top < viewTop + 2) break;
-          if (session.afterMs && cand.tsMs && cand.tsMs < session.afterMs) break;
+          if (cand.idBig >= frameMsgs[0].idBig) continue;
+          if (cand.rect.top < vp2.safeTop + 2) break;
+          if (session.afterBig !== null && cand.idBig < session.afterBig) break;
           if (session.limit > 0 && session.capturedMessages + frameMsgs.length >= session.limit) break;
           frameMsgs.unshift(cand);
         }
 
         const first = frameMsgs[0];
-        const divTop = precedingDividerTop(first.el, viewTop, first.rect.top);
-        const cropTop = Math.max(viewTop, Math.floor((divTop !== null ? divTop : first.rect.top) - 4));
-        const cropBottom = Math.min(viewBottom, Math.ceil(last.rect.bottom + 6));
+        const divTop = precedingDividerTop(first.el, vp2.safeTop, first.rect.top);
+        const cropTop = Math.max(vp2.safeTop, Math.floor((divTop !== null ? divTop : first.rect.top) - 4));
+        const cropBottom = Math.min(vp2.safeBottom, Math.ceil(last.rect.bottom + 4));
 
         session.pendingStep = {
-          finishIds: frameMsgs.map((m) => m.domId),
+          newCursorBig: first.idBig,
           clearTall: true,
           count: frameMsgs.length,
-          scrollDelta: -Math.max(0, Math.round(viewBottom - cropTop - 8)),
+          scrollDelta: -Math.max(0, Math.round(vp2.safeBottom - cropTop - 6)),
         };
         setHudVisible(false);
         await nextFrame();
         return {
           status: "capture",
           crop: {
-            x: cropX,
+            x: vp2.cropX,
             y: cropTop,
-            width: cropWidth,
+            width: vp2.cropWidth,
             height: Math.max(24, cropBottom - cropTop),
             viewportWidth: window.innerWidth,
             viewportHeight: window.innerHeight,
@@ -595,8 +751,10 @@
     session.pendingStep = null;
 
     if (step) {
-      for (const id of step.finishIds || []) session.capturedIds.add(id);
-      if (step.clearTall) session.tallDomId = null;
+      if (step.newCursorBig !== null && step.newCursorBig !== undefined) {
+        session.cursorBig = step.newCursorBig;
+      }
+      if (step.clearTall) session.tallIdBig = null;
       session.capturedMessages += step.count || 0;
       session.capturedFrames += 1;
 
@@ -609,7 +767,7 @@
       true,
       `Snapshot #${session.capturedFrames} · ${session.capturedMessages.toLocaleString()} msgs`
     );
-    await delay(120);
+    await delay(140);
     return {
       ok: true,
       capturedFrames: session.capturedFrames,
@@ -633,12 +791,13 @@
       }
       session = {
         direction: message.direction === "down" ? "down" : "up",
-        afterMs: message.afterMs || null,
-        beforeMs: message.beforeMs || null,
+        afterBig: message.afterMs ? msToSnowflakeBig(message.afterMs) : null,
+        beforeBig: message.beforeMs ? msToSnowflakeBig(message.beforeMs + 999) : null,
         limit: Number(message.limit) || 0,
         maxFrames: Number(message.maxFrames) || 0,
-        capturedIds: new Set(),
-        tallDomId: null,
+        cursorReady: false,
+        cursorBig: 0n,
+        tallIdBig: null,
         pendingStep: null,
         capturedFrames: 0,
         capturedMessages: 0,
@@ -679,8 +838,6 @@
     return true;
   }
 
-  // Firefox & Safari `browser.runtime.onMessage` expects a returned Promise;
-  // Chromium `chrome.runtime.onMessage` expects `sendResponse(...)` + `return true`.
   if (hasBrowserApi) {
     browser.runtime.onMessage.addListener((message, sender) => {
       if (!isTrustedSender(sender) || !message) return undefined;

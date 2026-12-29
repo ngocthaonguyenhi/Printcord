@@ -34,7 +34,7 @@ An open-source (MPL-2.0), local-only **Chrome / Edge / Brave / Firefox / Safari*
 ## Install (Chrome / Edge / Brave, Firefox & Safari)
 
 ### Chrome / Edge / Brave (`.zip`, unpacked, or `.crx`)
-1. Run `python3 scripts/package.py` (or clone this repository).
+1. Run `bash scripts/package.sh` (or clone this repository).
 2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select this repository folder (or unzip `dist/latest/chromium/discord-message-exporter-<version>-chromium.zip`).
@@ -42,30 +42,29 @@ An open-source (MPL-2.0), local-only **Chrome / Edge / Brave / Firefox / Safari*
 6. Reload any open Discord tabs.
 
 ### Firefox (`.xpi`)
-1. Run `python3 scripts/package.py` to generate `dist/latest/firefox/discord-message-exporter-<version>-firefox.xpi` (Firefox 128+ MV3).
+1. Run `bash scripts/package.sh` to generate `dist/latest/firefox/discord-message-exporter-<version>-firefox.xpi` (Firefox 128+ MV3).
 2. **Temporary / Developer load**: open `about:debugging` → **This Firefox** → **Load Temporary Add-on…** → pick `dist/latest/firefox/discord-message-exporter-<version>-firefox.xpi`.
 3. **Permanent install**: on Firefox Developer Edition / Nightly / ESR / LibreWolf / Waterfox (with `xpinstall.signatures.required` set to `false` in `about:config`), open the `.xpi` directly in Firefox — or upload the `.xpi` to [AMO](https://addons.mozilla.org/developers/) for free self-distributed signing.
 
 ### Safari on macOS (`.app`)
-1. Run `python3 scripts/package.py` (or `bash scripts/build_safari_macos.sh` on macOS with Xcode Command Line Tools installed) to produce **`dist/latest/safari/Message Exporter for Discord.app`**.
-   - When run on **macOS**, `package.py` automatically compiles the native `AppKit` + `SafariServices` Mach-O binaries (`swiftc`) and ad-hoc signs (`codesign`) the `.app` & `.appex` bundles.
-   - When run on **Linux/Windows**, `package.py` assembles the complete `.app` + `.appex` bundle directory (and `dist/latest/safari/discord-message-exporter-<version>-safari-app.zip`); opening it on a Mac with Xcode Command Line Tools or running `bash scripts/build_safari_macos.sh` compiles the native Mach-O binary in seconds (you can also pass `--xcode` to generate a full Xcode project via `xcrun safari-web-extension-converter`).
+1. Run `bash scripts/package.sh` (or `bash scripts/build_safari_macos.sh` on macOS with Xcode Command Line Tools installed) to produce **`dist/latest/safari/Message Exporter for Discord.app`**.
+   - When run on **macOS**, `package.sh` automatically compiles the native `AppKit` + `SafariServices` Mach-O binaries (`swiftc`) and ad-hoc signs (`codesign`) the `.app` & `.appex` bundles.
+   - When run on **Linux/Windows**, `package.sh` assembles the complete `.app` + `.appex` bundle directory (and `dist/latest/safari/discord-message-exporter-<version>-safari-app.zip`); opening it on a Mac with Xcode Command Line Tools or running `bash scripts/build_safari_macos.sh` compiles the native Mach-O binary in seconds (you can also pass `--xcode` to generate a full Xcode project via `xcrun safari-web-extension-converter`).
 2. Launch **`Message Exporter for Discord.app`** once, enable **Safari → Settings → Developer → Allow unsigned extensions**, then turn on **Message Exporter for Discord** in **Safari → Settings → Extensions**.
 
 ## Packaging & Testing
 
-Only Python 3.8+ (plus system `openssl` or `node` for CRX3 RSA-2048 signing) is needed to validate and build organized per-browser packages (`dist/latest/{chromium,firefox,safari}` and `dist/archive/v*/{chromium,firefox,safari}`):
+No Python or third-party packages are needed to package — only standard Unix/macOS shell utilities (`bash`, `zip`, `openssl`, `awk`, `od`):
 
 ```sh
-python3 scripts/package.py --check          # validate Chromium, Firefox & Safari manifests, HTML refs, ES imports & PNGs
-python3 scripts/package.py                  # build dist/latest/{chromium,firefox,safari} (auto-archives previous latest)
-python3 scripts/package.py --with-history   # also rebuild historical v0.1.0..v0.4.0 releases into dist/archive/
-python3 scripts/package.py --key mykey.pem  # sign .crx with a custom persistent RSA-2048 PEM key
-bash scripts/build_safari_macos.sh          # on macOS: compile & sign native Mach-O .app (add --xcode for Xcode project)
-python3 scripts/make_icons.py               # regenerate icons/ (pure Python stdlib, 4x4 supersampled)
+bash scripts/package.sh --check          # validate Chromium, Firefox & Safari manifests, HTML refs, ES imports & PNGs
+bash scripts/package.sh                  # build dist/latest/{chromium,firefox,safari} (auto-archives previous latest)
+bash scripts/package.sh --with-history   # also rebuild historical v0.1.0..v0.5.0 releases into dist/archive/
+bash scripts/package.sh --key mykey.pem  # sign .crx with a custom persistent RSA-2048 PEM key
+bash scripts/build_safari_macos.sh       # on macOS: compile & sign native Mach-O .app (add --xcode for Xcode project)
 ```
 
-To run the 97-case test suite (markdown, XSS/CSP escaping, HTML/JSON/CSV/TXT/DOCX/Snapshot formatters):
+To run the 100-case test suite (markdown, XSS/CSP escaping, HTML/JSON/CSV/TXT/DOCX/Snapshot formatters):
 
 ```sh
 node tests/run.mjs                   # with Node 18+ (also updates tests/output/sample.*)
@@ -99,7 +98,7 @@ export/     rate-limit-aware fetcher with pause/resume, live stats, snapshot gen
 src/lib/    api.js, normalize.js, markdown.js, html.js, formatters.js, snapshot.js, live_capture.js, docx.js, attachments.js, zip.js, util.js
 src/ui/     theme.css (shared graphite + teal/sky design system), dom.js
 icons/      extension icons (generated by scripts/make_icons.py)
-scripts/    package.py (validate + zip), make_icons.py — not shipped in the package
+scripts/    package.sh (pure-shell validator + multi-browser packager), build_safari_macos.sh — not shipped in the package
 ```
 
 ## License & Disclaimer
@@ -126,8 +125,8 @@ Tiện ích mã nguồn mở (MPL-2.0) chạy hoàn toàn cục bộ trên **Chr
 **Cài đặt trên các trình duyệt:**
 - **Chrome / Edge / Brave (`dist/latest/chromium/`)**: mở `chrome://extensions` → bật *Developer mode* → *Load unpacked* → chọn thư mục dự án hoặc giải nén file `*-chromium.zip` (hoặc cài `*-chromium.crx` chuẩn CRX3 trên Chromium / Linux / Enterprise policy).
 - **Firefox (`dist/latest/firefox/`)**: mở `about:debugging` → *This Firefox* → *Load Temporary Add-on…* → chọn `*-firefox.xpi` (hoặc cài vĩnh viễn trên Firefox Developer Edition / Nightly / ESR / LibreWolf hay ký miễn phí qua AMO).
-- **Safari trên macOS (`dist/latest/safari/`)**: chạy `python3 scripts/package.py` hoặc `bash scripts/build_safari_macos.sh` trên máy Mac (có Xcode Command Line Tools) để biên dịch & ký Mach-O cho `Message Exporter for Discord.app`, mở app 1 lần rồi bật trong *Safari → Settings → Extensions* (bật *Allow unsigned extensions* trong tab *Developer*).
+- **Safari trên macOS (`dist/latest/safari/`)**: chạy `bash scripts/package.sh` hoặc `bash scripts/build_safari_macos.sh` trên máy Mac (có Xcode Command Line Tools) để biên dịch & ký Mach-O cho `Message Exporter for Discord.app`, mở app 1 lần rồi bật trong *Safari → Settings → Extensions* (bật *Allow unsigned extensions* trong tab *Developer*).
 
-**Đóng gói & quản lý phiên bản (`dist/latest/` & `dist/archive/`):** chạy `python3 scripts/package.py` (thêm `--with-history` nếu muốn dựng lại toàn bộ các bản cũ từ Git) để xuất gọn gàng từng nhóm trình duyệt (`chromium/`, `firefox/`, `safari/`) cho bản mới nhất và các bản lưu trữ cũ.
+**Đóng gói & quản lý phiên bản (`dist/latest/` & `dist/archive/`):** chạy `bash scripts/package.sh` (thêm `--with-history` nếu muốn dựng lại toàn bộ các bản cũ từ Git) để xuất gọn gàng từng nhóm trình duyệt (`chromium/`, `firefox/`, `safari/`) cho bản mới nhất và các bản lưu trữ cũ.
 
 **Lưu ý:** việc dùng phiên đăng nhập cá nhân để gọi API có thể vi phạm Điều khoản Dịch vụ của Discord. Hãy tự cân nhắc rủi ro và chỉ sao lưu các cuộc trò chuyện bạn được phép truy cập.
