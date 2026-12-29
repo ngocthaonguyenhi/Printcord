@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Message Exporter for Discord",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Open-source, local-only message, attachment & chat snapshot exporter for Discord (HTML, JSON, CSV, TXT, DOCX, PNG, ZIP). Not affiliated with Discord Inc.",
   "minimum_chrome_version": "111",
   "icons": {

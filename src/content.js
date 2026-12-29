@@ -103,6 +103,109 @@
   }
 
   /**
+   * Dynamically detect and neutralize all Discord Visual Refresh CSS edge-fading effects
+   * (gradient overlay divs, ::before/::after gradient curtains, scroller mask-image fades,
+   * and upward composer box-shadows) that dim messages near the bottom message input bar.
+   * Re-runs on each frame in case React conditionally mounts gradient nodes during scrolling.
+   */
+  function suppressScrollerFadeEffects(scroller, list) {
+    if (!session) return;
+    if (!session.restorations) session.restorations = [];
+
+    const rememberStyle = (el, prop, val, priority = "important") => {
+      if (!el || !el.style) return;
+      if (!el.hasAttribute("data-dme-saved-" + prop)) {
+        el.setAttribute("data-dme-saved-" + prop, "1");
+        const prevVal = el.style.getPropertyValue(prop);
+        const prevPri = el.style.getPropertyPriority(prop);
+        session.restorations.push(() => {
+          el.removeAttribute("data-dme-saved-" + prop);
+          if (prevVal) el.style.setProperty(prop, prevVal, prevPri);
+          else el.style.removeProperty(prop);
+        });
+      }
+      el.style.setProperty(prop, val, priority);
+    };
+
+    const rememberAttr = (el, attr) => {
+      if (!el || el.hasAttribute(attr)) return;
+      el.setAttribute(attr, "1");
+      session.restorations.push(() => el.removeAttribute(attr));
+    };
+
+    // 1. Strip CSS mask-image / -webkit-mask-image edge fades on list, scroller, and layout ancestors
+    let anc = list;
+    while (anc && anc !== document.documentElement) {
+      const cs = getComputedStyle(anc);
+      if (cs.maskImage !== "none" || cs.webkitMaskImage !== "none" || (cs.mask && cs.mask !== "none")) {
+        rememberStyle(anc, "mask", "none");
+        rememberStyle(anc, "-webkit-mask", "none");
+        rememberStyle(anc, "mask-image", "none");
+        rememberStyle(anc, "-webkit-mask-image", "none");
+      }
+      if (getComputedStyle(anc, "::before").backgroundImage.includes("gradient")) {
+        rememberAttr(anc, "data-dme-hide-before");
+      }
+      if (getComputedStyle(anc, "::after").backgroundImage.includes("gradient")) {
+        rememberAttr(anc, "data-dme-hide-after");
+      }
+      if (anc.tagName === "BODY") break;
+      anc = anc.parentElement;
+    }
+
+    // 2. Scan elements around <main> outside the message list for gradient overlays & upward shadows
+    const mainEl = scroller.closest("main");
+    const scanRoot = (mainEl && mainEl.parentElement) || scroller.parentElement || document.body;
+    const sRect = scroller.getBoundingClientRect();
+
+    for (const el of scanRoot.querySelectorAll("*")) {
+      if (el === list || list.contains(el)) continue;
+
+      const bStyle = getComputedStyle(el, "::before");
+      if (bStyle.backgroundImage.includes("gradient") || bStyle.backdropFilter !== "none" || bStyle.webkitBackdropFilter !== "none") {
+        rememberAttr(el, "data-dme-hide-before");
+      }
+      const aStyle = getComputedStyle(el, "::after");
+      if (aStyle.backgroundImage.includes("gradient") || aStyle.backdropFilter !== "none" || aStyle.webkitBackdropFilter !== "none") {
+        rememberAttr(el, "data-dme-hide-after");
+      }
+
+      if (el.contains(list)) continue;
+
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+
+      const cs = getComputedStyle(el);
+      const hasInput =
+        el.tagName === "FORM" ||
+        el.tagName === "TEXTAREA" ||
+        el.tagName === "INPUT" ||
+        Boolean(el.querySelector('textarea, [role="textbox"], input'));
+
+      // Remove upward shadows/blurs on the composer container itself without hiding the layout anchor
+      if (hasInput) {
+        if (cs.boxShadow !== "none") rememberStyle(el, "box-shadow", "none");
+        continue;
+      }
+
+      // Any non-input decorative overlay strip spanning across the scroller with a gradient or blur
+      const overlapsHorizontally = r.width >= sRect.width * 0.35 && r.right > sRect.left + 40 && r.left < sRect.right - 40;
+      const nearScrollerEdges = r.height <= 200 && r.bottom >= sRect.top - 10 && r.top <= sRect.bottom + 40;
+      if (overlapsHorizontally && nearScrollerEdges) {
+        const hasGradient = cs.backgroundImage.includes("gradient");
+        const hasBlur = cs.backdropFilter !== "none" || cs.webkitBackdropFilter !== "none";
+        const isPassThrough = cs.pointerEvents === "none";
+        if (hasGradient || (isPassThrough && (hasBlur || cs.boxShadow !== "none"))) {
+          rememberStyle(el, "opacity", "0");
+          rememberStyle(el, "visibility", "hidden");
+          rememberStyle(el, "background", "none");
+          rememberStyle(el, "box-shadow", "none");
+        }
+      }
+    }
+  }
+
+  /**
    * Compute the unobstructed visible vertical band `[safeTop, safeBottom]` of `scroller`,
    * excluding Discord's bottom message composer (`<form>`) and top channel header bar so
    * bottom messages are never overlapped or sliced in half.
@@ -116,21 +219,31 @@
     const midY = (safeTop + safeBottom) / 2;
 
     // Exclude any top header bar overlapping scroller top
-    for (const sel of ['main section[class*="title"]', 'main [class*="upperContainer"]', 'main [class*="chatHeaderBar"]']) {
+    for (const sel of ['section[class*="title"]', '[class*="upperContainer"]', '[class*="chatHeaderBar"]']) {
       for (const el of document.querySelectorAll(sel)) {
+        if (!isElementVisiblyShown(el)) continue;
         const r = el.getBoundingClientRect();
+        if (r.right <= sRect.left + 20 || r.left >= sRect.right - 20) continue;
         if (r.height > 0 && r.bottom > safeTop && r.bottom < midY) {
           safeTop = Math.max(safeTop, Math.ceil(r.bottom + 4));
         }
       }
     }
 
-    // Exclude Discord's bottom message input box (<form> / channelTextArea) overlapping scroller bottom
-    for (const sel of ["main form", 'main [class*="channelTextArea"]', 'main [class*="bars__"]']) {
+    // Exclude Discord's bottom message input box (<form> / channelTextArea / channelBottomBar)
+    for (const sel of [
+      "main form",
+      "form",
+      '[class*="channelTextArea"]',
+      '[class*="channelBottomBar"]',
+      '[class*="bars__"]',
+    ]) {
       for (const el of document.querySelectorAll(sel)) {
+        if (!isElementVisiblyShown(el)) continue;
         const r = el.getBoundingClientRect();
+        if (r.right <= sRect.left + 20 || r.left >= sRect.right - 20) continue;
         if (r.height > 0 && r.top > midY && r.top < safeBottom + 12) {
-          safeBottom = Math.min(safeBottom, Math.floor(r.top - 6));
+          safeBottom = Math.min(safeBottom, Math.floor(r.top - 10));
         }
       }
     }
@@ -149,9 +262,47 @@
       [class*="messagesErrorBar"],
       [class*="typing_"],
       [class*="typingDots"],
+      [class*="chatGradient"],
+      [class*="scrollerGradient"],
+      [class*="bottomGradient"],
+      [class*="topGradient"],
       #---new-messages-bar {
         visibility: hidden !important;
+        opacity: 0 !important;
+        background: none !important;
+        box-shadow: none !important;
         pointer-events: none !important;
+      }
+      main,
+      main [class*="chatContent"],
+      main [class*="messagesWrapper"],
+      main [class*="scroller"],
+      [data-list-id="chat-messages"] {
+        mask-image: none !important;
+        -webkit-mask-image: none !important;
+        mask: none !important;
+        -webkit-mask: none !important;
+      }
+      main form,
+      main [class*="channelTextArea"],
+      main [class*="channelBottomBar"] {
+        box-shadow: none !important;
+      }
+      main form::before,
+      main form::after,
+      main [class*="channelTextArea"]::before,
+      main [class*="channelTextArea"]::after,
+      main [class*="messagesWrapper"]::before,
+      main [class*="messagesWrapper"]::after,
+      [data-dme-hide-before]::before,
+      [data-dme-hide-after]::after {
+        display: none !important;
+        content: none !important;
+        opacity: 0 !important;
+        background: none !important;
+        box-shadow: none !important;
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
       }
       [data-list-id="chat-messages"],
       [data-list-id="chat-messages"] * {
@@ -227,6 +378,18 @@
   }
 
   function removeCaptureOverlay() {
+    if (session && Array.isArray(session.restorations)) {
+      for (const restore of session.restorations) {
+        try {
+          restore();
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      session.restorations = [];
+    }
+    for (const el of document.querySelectorAll("[data-dme-hide-before]")) el.removeAttribute("data-dme-hide-before");
+    for (const el of document.querySelectorAll("[data-dme-hide-after]")) el.removeAttribute("data-dme-hide-after");
     const style = document.getElementById("dme-capture-clean");
     if (style) style.remove();
     const hud = document.getElementById("dme-capture-hud");
@@ -408,6 +571,7 @@
     for (let attempt = 0; attempt < 8; attempt++) {
       if (session.stopClicked) return { status: "done", reason: "stopped" };
 
+      suppressScrollerFadeEffects(scroller, list);
       const vp = computeSafeViewport(scroller);
       if (vp.viewHeight < 80) {
         return { status: "error", error: "Discord chat area is too short to capture messages." };
@@ -465,6 +629,7 @@
         // Wait for all visible lazy images & blurhash placeholders to finish loading & decoding,
         // then re-measure DOM rects so any image layout shift is accounted for!
         await waitForVisibleMediaReady(scroller, vp.safeTop, vp.safeBottom);
+        suppressScrollerFadeEffects(scroller, list);
         const vp2 = computeSafeViewport(scroller);
         items = queryMessages(list);
         firstIdx = items.findIndex((it) => it.idBig > session.cursorBig);
@@ -615,6 +780,7 @@
         }
 
         await waitForVisibleMediaReady(scroller, vp.safeTop, vp.safeBottom);
+        suppressScrollerFadeEffects(scroller, list);
         const vp2 = computeSafeViewport(scroller);
         items = queryMessages(list);
         lastIdx = -1;
@@ -824,8 +990,8 @@
     }
 
     if (message.type === "dme:capture-cleanup") {
-      session = null;
       removeCaptureOverlay();
+      session = null;
       return { ok: true };
     }
 
