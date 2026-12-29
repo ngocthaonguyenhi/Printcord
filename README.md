@@ -1,4 +1,20 @@
-# Message Exporter for Discord
+# Printcord
+
+[
+![Beta](https://img.shields.io/badge/Status-Beta-blue)](https://github.com/ngocthaonguyenhi/Printcord)
+[![License](https://img.shields.io/github/license/ngocthaonguyenhi/Printcord)](https://github.com/ngocthaonguyenhi/Printcord/blob/main/LICENSE)
+[![Stars](https://img.shields.io/github/stars/ngocthaonguyenhi/Printcord)](https://github.com/ngocthaonguyenhi/Printcord/stargazers)
+[![Forks](https://img.shields.io/github/forks/ngocthaonguyenhi/Printcord)](https://github.com/ngocthaonguyenhi/Printcord/network/members)
+[![Issues](https://img.shields.io/github/issues/ngocthaonguyenhi/Printcord)](https://github.com/ngocthaonguyenhi/Printcord/issues)
+[![Last Commit](https://img.shields.io/github/last-commit/ngocthaonguyenhi/Printcord)](https://github.com/ngocthaonguyenhi/Printcord/commits/main)
+
+---
+
+![Browser Extension](https://img.shields.io/badge/Type-Browser%20Extension-blue)
+![Local Only](https://img.shields.io/badge/Privacy-Local--Only-informational)
+![Open Source](https://img.shields.io/badge/Open%20Source-Yes-success)
+![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Edge%20%7C%20Brave%20%7C%20Firefox%20%7C%20Safari-orange
+)
 
 An open-source (MPL-2.0), local-only **Chrome / Edge / Brave / Firefox / Safari** WebExtension that exports messages, **attachments** (images, videos, audio, files), and **chat snapshots (screenshots)** from a Discord channel or DM to **HTML**, **JSON**, **CSV**, **TXT**, **Google Docs / Word (`.docx`)**, **PNG Snapshot Archives (`.zip`)**, and **Offline ZIP Bundles**.
 
